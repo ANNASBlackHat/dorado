@@ -23,7 +23,7 @@ from dorado.models import DigitStroke, TargetText
 ASPECT = 0.65
 """Normalized digit-box aspect ratio (width / height)."""
 
-SUPPORTED_CHARS = tuple("0123456789")
+SUPPORTED_CHARS = tuple("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ")
 
 _A = ASPECT
 
@@ -69,6 +69,32 @@ def _build_registry() -> dict[str, dict[str, np.ndarray]]:
         "7": [(0.0, 1.0), (_A, 1.0), (_A, 0.0)],
         "8": [(0.0, 0.0), (0.0, 0.5), (_A, 0.5), (_A, 1.0), (0.0, 1.0), (0.0, 0.5), (_A, 0.5), (_A, 0.0), (0.0, 0.0)],
         "9": [(0.0, 0.0), (_A, 0.0), (_A, 0.5), (0.0, 0.5), (0.0, 1.0), (_A, 1.0), (_A, 0.5)],
+        "A": [(0.0, 0.0), (0.0, 1.0), (_A, 1.0), (_A, 0.5), (0.0, 0.5), (_A, 0.5), (_A, 0.0)],
+        "B": [(0.0, 0.0), (0.0, 1.0), (_A * 0.85, 1.0), (_A * 0.85, 0.55), (0.0, 0.55), (_A, 0.5), (_A, 0.0), (0.0, 0.0)],
+        "C": [(_A, 1.0), (0.0, 1.0), (0.0, 0.0), (_A, 0.0)],
+        "D": [(0.0, 0.0), (0.0, 1.0), (_A * 0.8, 1.0), (_A, 0.75), (_A, 0.25), (_A * 0.8, 0.0), (0.0, 0.0)],
+        "E": [(_A, 1.0), (0.0, 1.0), (0.0, 0.5), (_A * 0.8, 0.5), (0.0, 0.5), (0.0, 0.0), (_A, 0.0)],
+        "F": [(_A, 1.0), (0.0, 1.0), (0.0, 0.5), (_A * 0.8, 0.5), (0.0, 0.5), (0.0, 0.0)],
+        "G": [(_A, 1.0), (0.0, 1.0), (0.0, 0.0), (_A, 0.0), (_A, 0.5), (_A * 0.5, 0.5)],
+        "H": [(0.0, 1.0), (0.0, 0.0), (0.0, 0.5), (_A, 0.5), (_A, 1.0), (_A, 0.0)],
+        "I": [(0.0, 1.0), (_A, 1.0), (_A * 0.5, 1.0), (_A * 0.5, 0.0), (0.0, 0.0), (_A, 0.0)],
+        "J": [(0.0, 1.0), (_A, 1.0), (_A, 0.0), (0.0, 0.0), (0.0, 0.35)],
+        "K": [(0.0, 1.0), (0.0, 0.0), (0.0, 0.5), (_A, 1.0), (0.0, 0.5), (_A, 0.0)],
+        "L": [(0.0, 1.0), (0.0, 0.0), (_A, 0.0)],
+        "M": [(0.0, 0.0), (0.0, 1.0), (_A * 0.5, 0.45), (_A, 1.0), (_A, 0.0)],
+        "N": [(0.0, 0.0), (0.0, 1.0), (_A, 0.0), (_A, 1.0)],
+        "O": [(0.0, 0.0), (_A, 0.0), (_A, 1.0), (0.0, 1.0), (0.0, 0.0)],
+        "P": [(0.0, 0.0), (0.0, 1.0), (_A, 1.0), (_A, 0.5), (0.0, 0.5)],
+        "Q": [(0.0, 0.0), (_A, 0.0), (_A, 1.0), (0.0, 1.0), (0.0, 0.0), (_A, 0.0), (_A * 0.65, 0.35)],
+        "R": [(0.0, 0.0), (0.0, 1.0), (_A, 1.0), (_A, 0.5), (0.0, 0.5), (_A, 0.0)],
+        "S": [(_A, 1.0), (0.0, 1.0), (0.0, 0.5), (_A, 0.5), (_A, 0.0), (0.0, 0.0)],
+        "T": [(0.0, 1.0), (_A, 1.0), (_A * 0.5, 1.0), (_A * 0.5, 0.0)],
+        "U": [(0.0, 1.0), (0.0, 0.0), (_A, 0.0), (_A, 1.0)],
+        "V": [(0.0, 1.0), (_A * 0.5, 0.0), (_A, 1.0)],
+        "W": [(0.0, 1.0), (_A * 0.25, 0.0), (_A * 0.5, 0.55), (_A * 0.75, 0.0), (_A, 1.0)],
+        "X": [(0.0, 1.0), (_A, 0.0), (_A * 0.5, 0.5), (0.0, 0.0), (_A, 1.0)],
+        "Y": [(0.0, 1.0), (_A * 0.5, 0.5), (_A, 1.0), (_A * 0.5, 0.5), (_A * 0.5, 0.0)],
+        "Z": [(0.0, 1.0), (_A, 1.0), (0.0, 0.0), (_A, 0.0)],
     }
     rounded: dict[str, np.ndarray] = {
         "0": _ellipse(_A / 2, 0.5, _A / 2, 0.5),
@@ -107,8 +133,8 @@ def available_digits() -> list[str]:
 
 
 def available_variants(char: str) -> list[str]:
-    """Variants available for one digit (always includes ``"blocky"``)."""
-    char = str(char)
+    """Variants available for one character (always includes ``"blocky"``)."""
+    char = str(char).upper()
     if char not in _STROKE_REGISTRY:
         raise ValueError(f"no stroke defined for {char!r}")
     return sorted(_STROKE_REGISTRY[char])
@@ -117,11 +143,11 @@ def available_variants(char: str) -> list[str]:
 def get_stroke(char: str, variant: str = "blocky") -> DigitStroke:
     """Return the :class:`DigitStroke` for ``char`` in ``variant``.
 
-    If the digit has no stroke for the requested variant, falls back to
+    If the character has no stroke for the requested variant, falls back to
     the ``"blocky"`` stroke (the returned ``DigitStroke.variant`` always
     reports the variant actually used).
     """
-    char = str(char)
+    char = str(char).upper()
     if char not in _STROKE_REGISTRY:
         raise ValueError(
             f"no stroke defined for {char!r}; supported chars: {', '.join(available_digits())}"
@@ -200,7 +226,7 @@ def build_target_text(
     if not text:
         raise ValueError("text must be non-empty")
     for ch in text:
-        if ch not in _STROKE_REGISTRY:
+        if ch.upper() not in _STROKE_REGISTRY:
             raise ValueError(
                 f"unsupported character {ch!r}; supported chars: {', '.join(available_digits())}"
             )

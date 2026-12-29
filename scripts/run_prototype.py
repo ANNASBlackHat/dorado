@@ -142,13 +142,17 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    slug = "".join(c if c.isalnum() else "_" for c in args.text)
+    syn_dir = Path("outputs/synthetic") if args.text == "2027" else Path(f"outputs/synthetic_{slug}")
+    jogja_dir = Path("outputs/jogja") if args.text == "2027" else Path(f"outputs/jogja_{slug}")
+
     # 1. Synthetic grid test
-    G_syn = create_synthetic_grid(width_m=4500.0, height_m=2500.0, block_size_m=100.0)
+    G_syn = create_synthetic_grid(width_m=5500.0, height_m=2500.0, block_size_m=100.0)
     edges_syn = graph_to_edges_array(G_syn)
     run_pipeline(
         G_syn,
         edges_syn,
-        out_dir=Path("outputs/synthetic"),
+        out_dir=syn_dir,
         text=args.text,
         sizes_m=(800.0,),
         angles_deg=(0.0,),
@@ -170,7 +174,7 @@ def main() -> None:
     run_pipeline(
         G_jogja,
         edges_jogja,
-        out_dir=Path("outputs/jogja"),
+        out_dir=jogja_dir,
         text=args.text,
         sizes_m=(700.0, 800.0, 950.0),
         angles_deg=(-6.0, 0.0, 6.0),

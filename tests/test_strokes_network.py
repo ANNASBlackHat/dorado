@@ -24,8 +24,8 @@ def _digit_lengths(digit_strokes: list[np.ndarray]) -> list[float]:
 
 class TestStrokeRegistry:
     def test_all_digits_have_blocky_stroke(self):
-        assert available_digits() == sorted("0123456789")
-        for ch in "0123456789":
+        assert available_digits() == sorted("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+        for ch in "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ":
             stroke = get_stroke(ch)
             assert stroke.char == ch
             assert stroke.variant == "blocky"
@@ -56,7 +56,7 @@ class TestStrokeRegistry:
 
     def test_unknown_char_raises(self):
         with pytest.raises(ValueError):
-            get_stroke("x")
+            get_stroke("?")
 
     def test_strokes_stay_in_normalized_box(self):
         for ch in "0123456789":
@@ -158,7 +158,7 @@ class TestBuildTargetText:
 
     def test_invalid_input_raises(self):
         with pytest.raises(ValueError):
-            build_target_text("2A27", 0.0, 0.0, 100.0)
+            build_target_text("2?27", 0.0, 0.0, 100.0)
         with pytest.raises(ValueError):
             build_target_text("", 0.0, 0.0, 100.0)
         with pytest.raises(ValueError):
