@@ -255,6 +255,10 @@ def _build_target_for_size(
     except (TypeError, ValueError):
         params = []
 
+    param_names = {p.name for p in params}
+    if {"center_x", "center_y", "digit_height_m"}.issubset(param_names):
+        return build_target_fn(text, center_x=0.0, center_y=0.0, digit_height_m=size_m)
+
     if len(params) >= 2:
         second = params[1]
         if second.kind in (
