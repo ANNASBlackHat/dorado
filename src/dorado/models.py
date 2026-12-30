@@ -24,6 +24,7 @@ class TargetText:
     all_points: np.ndarray  # concatenated (M, 2) in meters
     tangent_vectors: np.ndarray  # unit tangent (M, 2) per sample point
     digit_indices: np.ndarray  # (M,) int index into digit_chars
+    digit_corners: list[np.ndarray] = field(default_factory=list)  # per-digit key corners (Ci, 2) in meters
 
 
 @dataclass(frozen=True)
@@ -71,3 +72,4 @@ class RouteCandidate:
     score: ScoreBreakdown
     full_coords_m: np.ndarray  # concatenated route coordinates in meters
     coords_latlon: Optional[np.ndarray] = None  # (L, 2) [lat, lon]
+    connector_coords_m: list[np.ndarray] = field(default_factory=list)  # street connectors between digits
