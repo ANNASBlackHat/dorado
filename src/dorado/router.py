@@ -689,7 +689,12 @@ def route_target_on_graph(
         np.vstack(full_chunks) if full_chunks else np.empty((0, 2), dtype=np.float64)
     )
 
-    score = score_route(target, routed_digits)
+    score = score_route(
+        target,
+        routed_digits,
+        connector_coords_m=connector_coords_m,
+        digit_height_m=placement.digit_height_m,
+    )
 
     return RouteCandidate(
         placement=placement,

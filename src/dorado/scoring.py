@@ -11,9 +11,12 @@ _W_COVERAGE = 0.30
 _W_EXCESS = 0.30
 _W_DIRECTION = 0.20
 _W_WORST_DIGIT = 0.20
-_REJECTION_GATE_COV = 0.5
+_REJECTION_GATE_COV = 0.55
 _REJECTION_GATE_LEN_RATIO = 2.5
-_REJECTION_PENALTY = 0.5
+_REJECTION_GATE_WORST_DIGIT = 0.45
+_MIN_MATCH_THRESHOLD_M = 16.0
+_MAX_MATCH_THRESHOLD_M = 48.0
+_MATCH_THRESHOLD_HEIGHT_RATIO = 0.08
 
 
 def _polyline_length(coords: np.ndarray) -> float:
@@ -113,27 +116,68 @@ def _straightness_score(coords: np.ndarray) -> float:
     return float(np.clip(1.0 - np.mean(turn_angles) / np.pi, 0.0, 1.0))
 
 
+def _infer_digit_height_m(target: TargetText, digit_height_m: float | None) -> float:
+    """Return explicit digit height or infer it from the target bounding box."""
+    if digit_height_m is not None:
+        return float(digit_height_m)
+    if target.all_points.ndim == 2 and target.all_points.shape[0] > 0:
+        pts = np.asarray(target.all_points, dtype=np.float64)
+        return float(np.max(pts[:, 1]) - np.min(pts[:, 1]))
+    return 0.0
+
+
+def _baseline_bridge_points(
+    digit_strokes: list[np.ndarray], step_m: float = 20.0
+) -> list[np.ndarray]:
+    """Return resampled straight baseline bridges between adjacent digit boxes."""
+    bridges: list[np.ndarray] = []
+    for i in range(len(digit_strokes) - 1):
+        pts_a = np.asarray(digit_strokes[i], dtype=np.float64)
+        pts_b = np.asarray(digit_strokes[i + 1], dtype=np.float64)
+        if pts_a.ndim != 2 or pts_a.shape[0] == 0 or pts_b.ndim != 2 or pts_b.shape[0] == 0:
+            continue
+        br_a = np.array([float(np.max(pts_a[:, 0])), float(np.min(pts_a[:, 1]))], dtype=np.float64)
+        bl_b = np.array([float(np.min(pts_b[:, 0])), float(np.min(pts_b[:, 1]))], dtype=np.float64)
+        bridges.append(_resample_polyline(np.vstack((br_a, bl_b)), step_m=step_m))
+    return bridges
+
+
 def score_route(
     target: TargetText,
     routed_digits: list[RoutedDigit],
-    match_threshold_m: float = 60.0,
+    match_threshold_m: float | None = None,
+    connector_coords_m: list[np.ndarray] | None = None,
+    digit_height_m: float | None = None,
 ) -> ScoreBreakdown:
     """Compute the 4-component shape score for a routed candidate.
 
     Components:
         - coverage (weight 0.30): fraction of target sample points within
           ``match_threshold_m`` of the routed path.
-        - excess (weight 0.30): fraction of resampled routed path points within
-          ``match_threshold_m`` of the target strokes.
+        - excess (weight 0.30): fraction of resampled routed path points
+          (including connectors, when provided) within ``match_threshold_m``
+          of the target strokes or clean baseline bridges between digits.
         - direction (weight 0.20): combination of tangent direction alignment
           and straightness/low-turn simplicity.
         - worst_digit (weight 0.20): minimum per-digit normalized score across
           all digits in ``target.digit_strokes``.
 
-    Rejection gate:
-        If any digit has ``coverage < 0.5`` or ``length_m > 2.5 * target_len``,
-        ``total_score`` is multiplied by ``0.5``.
+    Tolerance:
+        When ``match_threshold_m`` is ``None``, it scales as 8% of digit height,
+        clamped to ``[16.0, 48.0]`` meters.
+
+    Hard rejection gate:
+        If any digit has ``coverage < 0.55``, ``length_m > 2.5 * target_len``,
+        or ``worst_digit < 0.45``, ``rejected`` is set to ``True`` and
+        ``total_score`` is set to ``0.0``.
     """
+    if match_threshold_m is None:
+        h = _infer_digit_height_m(target, digit_height_m)
+        match_threshold_m = max(
+            _MIN_MATCH_THRESHOLD_M,
+            min(_MAX_MATCH_THRESHOLD_M, _MATCH_THRESHOLD_HEIGHT_RATIO * h),
+        )
+
     n_digits = len(target.digit_strokes)
     total_distance_m = float(sum(rd.length_m for rd in routed_digits))
 
@@ -146,6 +190,7 @@ def score_route(
             total_score=0.0,
             per_digit_scores=[0.0] * n_digits,
             total_distance_m=total_distance_m,
+            rejected=True,
         )
 
     per_digit_scores: list[float] = []
@@ -210,6 +255,7 @@ def score_route(
             total_score=0.0,
             per_digit_scores=per_digit_scores,
             total_distance_m=total_distance_m,
+            rejected=True,
         )
 
     concat_r_pts = np.vstack(all_resampled_pts)
@@ -221,27 +267,50 @@ def score_route(
     t_tree_all = cKDTree(target_all)
 
     d_t_to_r_all, _ = r_tree_all.query(target_all)
-    d_r_to_t_all, _ = t_tree_all.query(concat_r_pts)
-
     coverage = float(np.mean(d_t_to_r_all <= match_threshold_m))
+
+    # Score excess across digits + connectors against target strokes + baseline bridges.
+    conn_resampled: list[np.ndarray] = []
+    if connector_coords_m:
+        for conn in connector_coords_m:
+            c_pts = _resample_polyline(conn, step_m=20.0)
+            if c_pts.shape[0] > 0:
+                conn_resampled.append(c_pts)
+
+    if conn_resampled:
+        excess_route_pts = np.vstack([concat_r_pts] + conn_resampled)
+        bridge_pts = _baseline_bridge_points(target.digit_strokes, step_m=20.0)
+        if bridge_pts:
+            excess_target_pts = np.vstack([target_all] + bridge_pts)
+            excess_target_tree = cKDTree(excess_target_pts)
+        else:
+            excess_target_tree = t_tree_all
+        d_r_to_t_all, _ = excess_target_tree.query(excess_route_pts)
+    else:
+        d_r_to_t_all, _ = t_tree_all.query(concat_r_pts)
+
     excess = float(np.mean(d_r_to_t_all <= match_threshold_m))
     dir_align = _direction_alignment(concat_r_pts, concat_r_tan, t_tree_all, target_tan)
     mean_straight = float(np.mean(straightness_scores)) if straightness_scores else 1.0
     direction = float(np.clip(0.75 * dir_align + 0.25 * mean_straight, 0.0, 1.0))
     worst_digit = float(min(per_digit_scores)) if per_digit_scores else 0.0
 
-    total_score = float(
-        np.clip(
-            _W_COVERAGE * coverage
-            + _W_EXCESS * excess
-            + _W_DIRECTION * direction
-            + _W_WORST_DIGIT * worst_digit,
-            0.0,
-            1.0,
-        )
-    )
+    if worst_digit < _REJECTION_GATE_WORST_DIGIT:
+        rejected = True
+
     if rejected:
-        total_score *= _REJECTION_PENALTY
+        total_score = 0.0
+    else:
+        total_score = float(
+            np.clip(
+                _W_COVERAGE * coverage
+                + _W_EXCESS * excess
+                + _W_DIRECTION * direction
+                + _W_WORST_DIGIT * worst_digit,
+                0.0,
+                1.0,
+            )
+        )
 
     return ScoreBreakdown(
         coverage=coverage,
@@ -251,6 +320,7 @@ def score_route(
         total_score=total_score,
         per_digit_scores=per_digit_scores,
         total_distance_m=total_distance_m,
+        rejected=rejected,
     )
 
 
@@ -266,16 +336,12 @@ def _distance_tie_key(
     return (1, out_of_range, -candidate.score.total_score)
 
 
-def rank_candidates(
+def _rank_group(
     candidates: list[RouteCandidate],
-    min_dist_m: float = 3500.0,
-    max_dist_m: float = 15000.0,
+    min_dist_m: float,
+    max_dist_m: float,
 ) -> list[RouteCandidate]:
-    """Rank candidates primarily by shape score, tie-breaking by distance range.
-
-    Candidates whose ``total_score`` falls within ``0.02`` of a group's leader
-    are ordered by whether their total distance lies in ``[min_dist_m, max_dist_m]``.
-    """
+    """Sort a homogeneous group by shape score with distance tie-breaking."""
     if len(candidates) <= 1:
         return list(candidates)
 
@@ -298,3 +364,24 @@ def rank_candidates(
         ranked.extend(group)
 
     return ranked
+
+
+def rank_candidates(
+    candidates: list[RouteCandidate],
+    min_dist_m: float = 3500.0,
+    max_dist_m: float = 15000.0,
+) -> list[RouteCandidate]:
+    """Rank non-rejected candidates ahead of rejected ones, then by score.
+
+    Within each group, candidates whose ``total_score`` falls within ``0.02``
+    of a sub-group's leader are ordered by whether their total distance lies
+    in ``[min_dist_m, max_dist_m]``.
+    """
+    if len(candidates) <= 1:
+        return list(candidates)
+
+    valid = [c for c in candidates if not c.score.rejected]
+    rejected = [c for c in candidates if c.score.rejected]
+    return _rank_group(valid, min_dist_m, max_dist_m) + _rank_group(
+        rejected, min_dist_m, max_dist_m
+    )

@@ -301,21 +301,127 @@ def test_score_route_rejection_gate() -> None:
         target,
         [RoutedDigit(char="7", node_ids=[0, 1, 2], coords_m=good_coords, length_m=1000.0)],
     )
+    assert good.rejected is False
+    assert good.total_score > 0.7
+
     # Same coords, but wildly inflated length (> 2.5 * target_len).
     bloated = score_route(
         target,
         [RoutedDigit(char="7", node_ids=[0, 1, 2], coords_m=good_coords, length_m=3000.0)],
     )
-    assert bloated.total_score == pytest.approx(0.5 * good.total_score, rel=1e-6)
+    assert bloated.rejected is True
+    assert bloated.total_score == 0.0
 
-    # Low coverage (< 0.5) triggers the rejection gate too.
+    # Low coverage (< 0.55) triggers the hard rejection gate too.
     short_coords = np.array([[0.0, 600.0], [150.0, 600.0]], dtype=np.float64)
     low_cov = score_route(
         target,
         [RoutedDigit(char="7", node_ids=[0, 1], coords_m=short_coords, length_m=150.0)],
     )
-    assert low_cov.coverage < 0.5
-    assert low_cov.total_score < 0.5
+    assert low_cov.coverage < 0.55
+    assert low_cov.rejected is True
+    assert low_cov.total_score == 0.0
+
+
+def test_score_route_relative_threshold_scales_with_height() -> None:
+    # Single vertical segment of height 400 m shifted orthogonally in x.
+    # At digit_height_m=400.0, match_threshold_m = 0.08 * 400 = 32.0 m.
+    verts = np.array([[0.0, 0.0], [0.0, 400.0]], dtype=np.float64)
+    target = _make_target([("1", verts)])
+
+    # Offset by 30 m (inside 32 m tolerance) -> full coverage, not rejected.
+    shifted_inside = verts + np.array([30.0, 0.0])
+    inside = score_route(
+        target,
+        [RoutedDigit(char="1", node_ids=[0, 1], coords_m=shifted_inside, length_m=400.0)],
+        digit_height_m=400.0,
+    )
+    assert inside.coverage == pytest.approx(1.0)
+    assert inside.rejected is False
+
+    # Offset by 35 m (outside 32 m tolerance) -> misses all points, rejected.
+    shifted_outside = verts + np.array([35.0, 0.0])
+    outside = score_route(
+        target,
+        [RoutedDigit(char="1", node_ids=[0, 1], coords_m=shifted_outside, length_m=400.0)],
+        digit_height_m=400.0,
+    )
+    assert outside.coverage == 0.0
+    assert outside.rejected is True
+    assert outside.total_score == 0.0
+
+    # Without explicit digit_height_m, target bounding box height (400 m) is inferred.
+    inferred_inside = score_route(
+        target,
+        [RoutedDigit(char="1", node_ids=[0, 1], coords_m=shifted_inside, length_m=400.0)],
+    )
+    inferred_outside = score_route(
+        target,
+        [RoutedDigit(char="1", node_ids=[0, 1], coords_m=shifted_outside, length_m=400.0)],
+    )
+    assert inferred_inside.coverage == pytest.approx(1.0)
+    assert inferred_outside.coverage == 0.0
+
+
+def test_score_route_penalizes_bad_connector_not_baseline() -> None:
+    d0 = np.array(
+        [
+            [0.0, 0.0],
+            [0.0, 600.0],
+            [400.0, 600.0],
+            [400.0, 0.0],
+            [0.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    d1 = _digit_7_vertices(offset_x=600.0, offset_y=0.0)
+    target = _make_target([("0", d0), ("7", d1)])
+    routed = [
+        RoutedDigit(char="0", node_ids=[0, 1, 2, 3, 4], coords_m=d0, length_m=2000.0),
+        RoutedDigit(char="7", node_ids=[5, 6, 7], coords_m=d1, length_m=1000.0),
+    ]
+
+    # Clean horizontal baseline bridge from bottom-right of "0" to bottom-left of "7".
+    baseline_conn = np.array([[400.0, 0.0], [600.0, 0.0]], dtype=np.float64)
+    clean_score = score_route(
+        target,
+        routed,
+        connector_coords_m=[baseline_conn],
+        digit_height_m=600.0,
+    )
+
+    # Bad connector cutting vertically up through the middle of "0" and across.
+    vertical_conn = np.array(
+        [[200.0, 0.0], [200.0, 600.0], [600.0, 0.0]],
+        dtype=np.float64,
+    )
+    bad_score = score_route(
+        target,
+        routed,
+        connector_coords_m=[vertical_conn],
+        digit_height_m=600.0,
+    )
+
+    assert clean_score.excess == pytest.approx(1.0)
+    assert bad_score.excess < clean_score.excess
+    assert bad_score.total_score < clean_score.total_score
+
+
+def test_rank_candidates_non_rejected_ahead_of_rejected() -> None:
+    G, _ = _build_grid_graph()
+    target = _make_target([("7", _digit_7_vertices())])
+    placement = PlacementCandidate(400.0, 500.0, 600.0, 0.0, 1.0)
+    base = route_target_on_graph(G, target, placement)
+
+    rejected_high = replace(
+        base, score=replace(base.score, total_score=0.95, total_distance_m=9000.0, rejected=True)
+    )
+    valid_low = replace(
+        base, score=replace(base.score, total_score=0.55, total_distance_m=2000.0, rejected=False)
+    )
+    ranked = rank_candidates([rejected_high, valid_low])
+    assert ranked[0].score.rejected is False
+    assert ranked[1].score.rejected is True
 
 
 def test_rank_candidates_default_range() -> None:
