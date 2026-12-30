@@ -10,9 +10,14 @@ import networkx as nx
 import numpy as np
 import pytest
 
-from dorado.models import PlacementCandidate, TargetText
-from dorado.render import export_gpx, render_debug_overlay, render_strava_preview
-from dorado.router import route_target_on_graph
+from dorado.models import PlacementCandidate, RoutedDigit, TargetText
+from dorado.render import (
+    _compute_debug_bounds,
+    export_gpx,
+    render_debug_overlay,
+    render_strava_preview,
+)
+from dorado.router import _remove_spurs, route_target_on_graph
 from dorado.scoring import _compute_tangents, rank_candidates, score_route
 
 
@@ -59,15 +64,18 @@ def _sample_polyline(vertices: np.ndarray, step_m: float = 25.0) -> np.ndarray:
 
 def _make_target(chars_and_vertices: list[tuple[str, np.ndarray]]) -> TargetText:
     digit_strokes: list[np.ndarray] = []
+    digit_corners: list[np.ndarray] = []
     digit_chars: list[str] = []
     all_pts: list[np.ndarray] = []
     all_tan: list[np.ndarray] = []
     digit_indices: list[np.ndarray] = []
 
     for idx, (ch, verts) in enumerate(chars_and_vertices):
-        sampled = _sample_polyline(np.asarray(verts, dtype=np.float64), step_m=25.0)
+        verts_arr = np.asarray(verts, dtype=np.float64)
+        sampled = _sample_polyline(verts_arr, step_m=25.0)
         tangents = _compute_tangents(sampled)
         digit_strokes.append(sampled)
+        digit_corners.append(verts_arr)
         digit_chars.append(ch)
         all_pts.append(sampled)
         all_tan.append(tangents)
@@ -80,6 +88,7 @@ def _make_target(chars_and_vertices: list[tuple[str, np.ndarray]]) -> TargetText
         all_points=np.vstack(all_pts),
         tangent_vectors=np.vstack(all_tan),
         digit_indices=np.concatenate(digit_indices),
+        digit_corners=digit_corners,
     )
 
 
@@ -215,5 +224,137 @@ def test_render_and_gpx_export(tmp_path: Path) -> None:
     parsed = gpxpy.parse(gpx_xml)
     assert len(parsed.tracks) == 1
     assert parsed.tracks[0].name == "27"
+    assert len(cand.connector_coords_m) == 1
+    assert cand.connector_coords_m[0].shape[0] >= 2
+    assert len(parsed.tracks[0].segments) == 1
+    assert len(parsed.tracks[0].segments[0].points) >= sum(
+        rd.coords_m.shape[0] for rd in cand.routed_digits
+    )
+
+
+def test_spur_removal() -> None:
+    assert _remove_spurs([1, 2, 3, 2, 4], protected_nodes=set()) == [1, 2, 4]
+    assert _remove_spurs([1, 2, 3, 4, 3, 2, 5], protected_nodes=set()) == [1, 2, 5]
+    # Protected corner node must not be stripped.
+    assert _remove_spurs([1, 2, 3, 2, 4], protected_nodes={3}) == [1, 2, 3, 2, 4]
+
+
+def test_multi_digit_connector_populated() -> None:
+    G, _ = _build_grid_graph(nx_nodes=16, ny_nodes=12, step_m=100.0)
+    target = _make_target(
+        [
+            ("2", _digit_2_vertices(offset_x=100.0, offset_y=200.0)),
+            ("7", _digit_7_vertices(offset_x=700.0, offset_y=200.0)),
+        ]
+    )
+    placement = PlacementCandidate(600.0, 500.0, 600.0, 0.0, 1.0)
+    cand = route_target_on_graph(G, target, placement)
+
+    assert len(cand.routed_digits) == 2
+    assert len(cand.connector_coords_m) == 1
+    conn = cand.connector_coords_m[0]
+    assert conn.shape[0] >= 2
+    # Connector connects end of digit 0 to start of digit 1.
+    np.testing.assert_allclose(conn[0], cand.routed_digits[0].coords_m[-1])
+    np.testing.assert_allclose(conn[-1], cand.routed_digits[1].coords_m[0])
+    assert cand.full_coords_m.shape[0] == (
+        cand.routed_digits[0].coords_m.shape[0]
+        + conn.shape[0]
+        + cand.routed_digits[1].coords_m.shape[0]
+    )
+
+
+def test_debug_overlay_zoomed_bounds(tmp_path: Path) -> None:
+    G, _ = _build_grid_graph(nx_nodes=16, ny_nodes=12, step_m=100.0)
+    target = _make_target(
+        [
+            ("2", _digit_2_vertices(offset_x=100.0, offset_y=200.0)),
+            ("7", _digit_7_vertices(offset_x=700.0, offset_y=200.0)),
+        ]
+    )
+    placement = PlacementCandidate(600.0, 500.0, 600.0, 0.0, 1.0)
+    cand = route_target_on_graph(G, target, placement)
+
+    # Include an 80 km province-wide edge array.
+    far_edges = np.array(
+        [
+            [[-40_000.0, -40_000.0], [40_000.0, 40_000.0]],
+            [[0.0, 0.0], [100.0, 0.0]],
+            [[200.0, 300.0], [300.0, 300.0]],
+        ],
+        dtype=np.float64,
+    )
+    xlim, ylim = _compute_debug_bounds(target, cand)
+    assert xlim[1] - xlim[0] < 3000.0
+    assert ylim[1] - ylim[0] < 3000.0
+
+    debug_png = tmp_path / "zoomed_debug.png"
+    render_debug_overlay(far_edges, target, cand, str(debug_png))
+    assert debug_png.exists() and debug_png.stat().st_size > 0
+
+
+def test_score_route_rejection_gate() -> None:
+    target = _make_target([("7", _digit_7_vertices(offset_x=0.0, offset_y=0.0))])
+    # Target length for digit 7 is 400 + 600 = 1000 m.
+    good_coords = _digit_7_vertices(offset_x=0.0, offset_y=0.0)
+    good = score_route(
+        target,
+        [RoutedDigit(char="7", node_ids=[0, 1, 2], coords_m=good_coords, length_m=1000.0)],
+    )
+    # Same coords, but wildly inflated length (> 2.5 * target_len).
+    bloated = score_route(
+        target,
+        [RoutedDigit(char="7", node_ids=[0, 1, 2], coords_m=good_coords, length_m=3000.0)],
+    )
+    assert bloated.total_score == pytest.approx(0.5 * good.total_score, rel=1e-6)
+
+    # Low coverage (< 0.5) triggers the rejection gate too.
+    short_coords = np.array([[0.0, 600.0], [150.0, 600.0]], dtype=np.float64)
+    low_cov = score_route(
+        target,
+        [RoutedDigit(char="7", node_ids=[0, 1], coords_m=short_coords, length_m=150.0)],
+    )
+    assert low_cov.coverage < 0.5
+    assert low_cov.total_score < 0.5
+
+
+def test_rank_candidates_default_range() -> None:
+    G, _ = _build_grid_graph()
+    target = _make_target([("7", _digit_7_vertices())])
+    placement = PlacementCandidate(400.0, 500.0, 600.0, 0.0, 1.0)
+    base = route_target_on_graph(G, target, placement)
+
+    # 4.9 km is inside default [3500, 15000], whereas 18 km is outside.
+    cand_out = replace(base, score=replace(base.score, total_score=0.85, total_distance_m=18000.0))
+    cand_in = replace(base, score=replace(base.score, total_score=0.84, total_distance_m=4900.0))
+
+    ranked = rank_candidates([cand_out, cand_in])
+    assert [c.score.total_score for c in ranked] == [0.84, 0.85]
+
+
+def test_gpx_export_backward_compatible_no_connectors(tmp_path: Path) -> None:
+    G, _ = _build_grid_graph(nx_nodes=16, ny_nodes=12, step_m=100.0)
+    target = _make_target(
+        [
+            ("2", _digit_2_vertices(offset_x=100.0, offset_y=200.0)),
+            ("7", _digit_7_vertices(offset_x=700.0, offset_y=200.0)),
+        ]
+    )
+    placement = PlacementCandidate(600.0, 500.0, 600.0, 0.0, 1.0)
+    cand = route_target_on_graph(G, target, placement)
+
+    digit_xy = np.vstack([rd.coords_m for rd in cand.routed_digits])
+    latlon = np.column_stack(
+        (
+            37.77 + digit_xy[:, 1] / 111_000.0,
+            -122.42 + digit_xy[:, 0] / 88_000.0,
+        )
+    )
+    legacy = replace(cand, connector_coords_m=[], coords_latlon=latlon)
+    gpx_path = tmp_path / "legacy.gpx"
+    export_gpx(legacy, str(gpx_path), name="27")
+
+    parsed = gpxpy.parse(gpx_path.read_text(encoding="utf-8"))
+    assert len(parsed.tracks) == 1
     assert len(parsed.tracks[0].segments) == 2
     assert sum(len(s.points) for s in parsed.tracks[0].segments) == latlon.shape[0]
