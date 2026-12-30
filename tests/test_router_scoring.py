@@ -438,6 +438,34 @@ def test_rank_candidates_default_range() -> None:
     assert [c.score.total_score for c in ranked] == [0.84, 0.85]
 
 
+def _digit_0_vertices(offset_x: float = 200.0, offset_y: float = 200.0) -> np.ndarray:
+    return np.array(
+        [
+            [offset_x, offset_y],
+            [offset_x + 400.0, offset_y],
+            [offset_x + 400.0, offset_y + 600.0],
+            [offset_x, offset_y + 600.0],
+            [offset_x, offset_y],
+        ],
+        dtype=np.float64,
+    )
+
+
+def _digit_6_vertices(offset_x: float = 200.0, offset_y: float = 200.0) -> np.ndarray:
+    return np.array(
+        [
+            [offset_x + 400.0, offset_y + 600.0],
+            [offset_x, offset_y + 600.0],
+            [offset_x, offset_y + 300.0],
+            [offset_x + 400.0, offset_y + 300.0],
+            [offset_x + 400.0, offset_y],
+            [offset_x, offset_y],
+            [offset_x, offset_y + 300.0],
+        ],
+        dtype=np.float64,
+    )
+
+
 def test_gpx_export_backward_compatible_no_connectors(tmp_path: Path) -> None:
     G, _ = _build_grid_graph(nx_nodes=16, ny_nodes=12, step_m=100.0)
     target = _make_target(
@@ -464,3 +492,59 @@ def test_gpx_export_backward_compatible_no_connectors(tmp_path: Path) -> None:
     assert len(parsed.tracks) == 1
     assert len(parsed.tracks[0].segments) == 2
     assert sum(len(s.points) for s in parsed.tracks[0].segments) == latlon.shape[0]
+
+
+def test_joint_dp_02_clean_baseline_connector() -> None:
+    G, _ = _build_grid_graph(nx_nodes=16, ny_nodes=12, step_m=100.0)
+    target = _make_target(
+        [
+            ("0", _digit_0_vertices(offset_x=200.0, offset_y=200.0)),
+            ("2", _digit_2_vertices(offset_x=800.0, offset_y=200.0)),
+        ]
+    )
+    placement = PlacementCandidate(
+        center_x=700.0, center_y=500.0, digit_height_m=600.0, angle_deg=0.0, rough_score=1.0
+    )
+
+    cand = route_target_on_graph(G, target, placement)
+
+    assert len(cand.routed_digits) == 2
+    assert len(cand.connector_coords_m) == 1
+    conn = cand.connector_coords_m[0]
+    assert conn.shape[0] >= 2
+    # Connector stays on a single horizontal corridor (baseline y=200 or topline y=800).
+    y_vals = conn[:, 1]
+    assert float(np.ptp(y_vals)) < 1e-6
+    assert float(y_vals[0]) in (200.0, 800.0)
+    assert not cand.score.rejected
+    assert cand.score.total_score > 0.75
+
+
+def test_joint_dp_2026_clean_connectors_and_high_score() -> None:
+    G, _ = _build_grid_graph(nx_nodes=28, ny_nodes=12, step_m=100.0)
+    target = _make_target(
+        [
+            ("2", _digit_2_vertices(offset_x=200.0, offset_y=200.0)),
+            ("0", _digit_0_vertices(offset_x=800.0, offset_y=200.0)),
+            ("2", _digit_2_vertices(offset_x=1400.0, offset_y=200.0)),
+            ("6", _digit_6_vertices(offset_x=2000.0, offset_y=200.0)),
+        ]
+    )
+    placement = PlacementCandidate(
+        center_x=1300.0, center_y=500.0, digit_height_m=600.0, angle_deg=0.0, rough_score=1.0
+    )
+
+    cand = route_target_on_graph(G, target, placement)
+
+    assert len(cand.routed_digits) == 4
+    assert len(cand.connector_coords_m) == 3
+    for conn in cand.connector_coords_m:
+        assert conn.shape[0] >= 2
+        # No vertical cut through '0' or any digit interior: every connector stays flat.
+        assert float(np.ptp(conn[:, 1])) < 1e-6
+        assert float(conn[0, 1]) in (200.0, 800.0)
+    # All connectors share the same corridor (one clean baseline or topline).
+    corridors = {float(conn[0, 1]) for conn in cand.connector_coords_m}
+    assert len(corridors) == 1
+    assert not cand.score.rejected
+    assert cand.score.total_score > 0.75
