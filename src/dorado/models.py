@@ -61,6 +61,7 @@ class ScoreBreakdown:
     total_score: float  # weighted sum in [0, 1]
     per_digit_scores: list[float] = field(default_factory=list)
     total_distance_m: float = 0.0
+    rejected: bool = False
 
 
 @dataclass(frozen=True)
