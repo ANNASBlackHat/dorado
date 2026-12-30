@@ -158,6 +158,82 @@ def get_stroke(char: str, variant: str = "blocky") -> DigitStroke:
     return DigitStroke(char=char, points=variants[variant], variant=variant)
 
 
+def _dedup_consecutive(points: np.ndarray) -> np.ndarray:
+    """Drop consecutive duplicate points of a polyline (keeps first and last)."""
+    pts = np.asarray(points, dtype=np.float64)
+    if len(pts) <= 1:
+        return pts
+    gaps = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+    return pts[np.concatenate([np.array([True]), gaps > 1e-9])]
+
+
+def _rdp_simplify(points: np.ndarray, tol: float) -> np.ndarray:
+    """Ramer-Douglas-Peucker simplification (endpoints always kept)."""
+    pts = np.asarray(points, dtype=np.float64)
+    n = len(pts)
+    if n < 3 or tol <= 0:
+        return pts.copy()
+    keep = np.zeros(n, dtype=bool)
+    keep[0] = keep[-1] = True
+    stack = [(0, n - 1)]
+    while stack:
+        i, j = stack.pop()
+        if j - i < 2:
+            continue
+        a, b = pts[i], pts[j]
+        seg = b - a
+        seg_len = float(np.hypot(seg[0], seg[1]))
+        sub = pts[i + 1 : j]
+        if seg_len < 1e-12:
+            dist = np.linalg.norm(sub - a, axis=1)
+        else:
+            rel = sub - a
+            dist = np.abs(rel[:, 0] * seg[1] - rel[:, 1] * seg[0]) / seg_len
+        k = int(np.argmax(dist)) + i + 1
+        if float(dist.max()) > tol:
+            keep[k] = True
+            stack.append((i, k))
+            stack.append((k, j))
+    return pts[keep]
+
+
+def _uniform_key_points(points: np.ndarray, n: int) -> np.ndarray:
+    """Exactly ``n`` points (incl. endpoints) at uniform arc-length spacing."""
+    pts = np.asarray(points, dtype=np.float64)
+    if len(pts) < 2 or n < 2:
+        return pts[:n].copy()
+    total = float(np.sum(np.linalg.norm(np.diff(pts, axis=0), axis=1)))
+    if total <= 1e-9:
+        return pts[:n].copy()
+    resampled, _ = _resample_polyline(pts, total / (n - 1))
+    return resampled[:n]
+
+
+def _key_corners_rounded(points: np.ndarray) -> np.ndarray:
+    """Reduce a dense rounded-variant stroke to ~4-9 key corner/endpoint vertices.
+
+    Ramer-Douglas-Peucker simplification with a tolerance sweep until at most
+    9 points survive; the result is padded to at least 4 (or cut to 9) with
+    uniform arc-length key vertices when needed.  Endpoints are preserved.
+    """
+    pts = np.asarray(points, dtype=np.float64)
+    chosen: np.ndarray | None = None
+    diag = float(np.hypot(*(pts.max(axis=0) - pts.min(axis=0)))) if len(pts) else 0.0
+    if len(pts) > 9 and diag > 1e-9:
+        for frac in (0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5):
+            cand = _rdp_simplify(pts, frac * diag)
+            if len(cand) <= 9:
+                chosen = cand
+                break
+    if chosen is None:
+        chosen = pts
+    if len(chosen) > 9:
+        chosen = _uniform_key_points(chosen, 9)
+    elif len(chosen) < 4:
+        chosen = _uniform_key_points(chosen, 4)
+    return chosen
+
+
 def _resample_polyline(points: np.ndarray, step_m: float) -> tuple[np.ndarray, np.ndarray]:
     """Resample a polyline (meters) at ``step_m`` arc-length intervals.
 
@@ -219,8 +295,12 @@ def build_target_text(
     resampled at ``sample_step_m`` arc-length intervals.
 
     Returns a :class:`~dorado.models.TargetText` with per-digit sampled
-    points, unit ``tangent_vectors`` and the ``digit_indices`` mapping each
-    sample to its character.
+    points, unit ``tangent_vectors``, the ``digit_indices`` mapping each
+    sample to its character, and ``digit_corners``: for each character a
+    ``(Ci, 2)`` array of key corner/end vertices in meters (the transformed
+    stroke vertices for the blocky variant, or RDP-simplified key vertices
+    with 4-9 points for the rounded variant), in the same rotated/placed
+    frame as ``digit_strokes``.
     """
     text = str(text)
     if not text:
@@ -251,6 +331,7 @@ def build_target_text(
     digit_arrays: list[np.ndarray] = []
     tangent_arrays: list[np.ndarray] = []
     index_arrays: list[np.ndarray] = []
+    corner_arrays: list[np.ndarray] = []
     for i, stroke in enumerate(strokes):
         # points live in [0, ASPECT] x [0, 1], so the height scales both axes
         placed = stroke.points * float(digit_height_m)
@@ -264,6 +345,15 @@ def build_target_text(
         tangent_arrays.append(tans)
         index_arrays.append(np.full(len(pts), i, dtype=np.int64))
 
+        # Key corners in the same transformed frame: blocky strokes keep
+        # their (deduped) vertices, rounded strokes get 4-9 RDP key points.
+        if stroke.variant == "rounded":
+            corners_norm = _key_corners_rounded(stroke.points)
+        else:
+            corners_norm = _dedup_consecutive(stroke.points)
+        c_placed = corners_norm * float(digit_height_m) + np.array([x0 + i * (char_w_m + gap_m), y0])
+        corner_arrays.append(center + (rot @ (c_placed - center).T).T)
+
     all_points = np.concatenate(digit_arrays, axis=0)
     all_tangents = np.concatenate(tangent_arrays, axis=0)
     all_indices = np.concatenate(index_arrays)
@@ -275,4 +365,5 @@ def build_target_text(
         all_points=all_points,
         tangent_vectors=all_tangents,
         digit_indices=all_indices,
+        digit_corners=corner_arrays,
     )

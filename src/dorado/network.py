@@ -100,6 +100,134 @@ def graph_to_edges_array(G: nx.MultiDiGraph) -> np.ndarray:
     return np.asarray(rows, dtype=np.float64).reshape(len(rows), 2, 2)
 
 
+def graph_to_edges_with_weights(
+    G: nx.MultiDiGraph,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(edges_m, run_multipliers)`` for weighted street-hierarchy routing.
+
+    ``edges_m`` is the same ``(E, 2, 2)`` array as
+    :func:`graph_to_edges_array` (same edge order) and ``run_multipliers`` is a
+    float64 array of shape ``(E,)`` holding the per-edge ``run_multiplier``
+    attribute (set by :func:`apply_highway_weights`; edges without the
+    attribute default to ``1.0``).  Multiply ``run_multipliers`` by the
+    per-row segment length to obtain ``run_weight``; downstream code (e.g.
+    ``funnel.py``) can use it to prefer clean runnable streets over footpaths
+    or penalized motorways without changing the backward-compatible
+    :func:`graph_to_edges_array` contract.
+    """
+    edges_m = graph_to_edges_array(G)
+    multipliers = np.array(
+        [float(data.get("run_multiplier", 1.0)) for _u, _v, _k, data in G.edges(keys=True, data=True)],
+        dtype=np.float64,
+    )
+    if edges_m.shape[0] == 0:
+        multipliers = np.empty((0,), dtype=np.float64)
+    return edges_m, multipliers
+
+
+#: Street classes excluded from running (heavily penalized rather than dropped
+#: so the graph topology stays connected for the router).
+_EXCLUDED_HIGHWAYS = {"motorway", "motorway_link", "trunk", "trunk_link"}
+_EXCLUDED_MULTIPLIER = 1e6
+
+#: Highway tag -> run multiplier (``run_weight = length * multiplier``).
+_HIGHWAY_MULTIPLIERS: dict[str, float] = {
+    # clean runnable streets
+    "residential": 1.0,
+    "tertiary": 1.0,
+    "secondary": 1.0,
+    "unclassified": 1.0,
+    "living_street": 1.0,
+    "primary": 1.3,
+    "service": 1.8,
+    "track": 1.8,
+    # hard-surface foot paths: runnable but penalized
+    "footway": 2.2,
+    "path": 2.2,
+    "pedestrian": 2.2,
+    "steps": 2.2,
+}
+
+
+def prune_dead_ends(G: nx.MultiDiGraph) -> nx.MultiDiGraph:
+    """Remove cul-de-sac (dead-end) alleys from a *copy* of ``G``.
+
+    A dead-end node has at most one distinct neighbor and total degree
+    (in + out) <= 2, i.e. a single bidirectional or one-way stub.  Removal is
+    iterative: peeling one stub can turn its neighbor into a new dead end, so
+    the walk continues until no such node remains.  The router therefore never
+    detours into a gang / dead-end alley.  ``G`` is not modified; the pruned
+    copy is returned.
+    """
+    H = G.copy()
+
+    def _is_dead(n) -> bool:
+        neighbors = (set(H.predecessors(n)) | set(H.successors(n))) - {n}
+        return len(neighbors) <= 1 and H.in_degree(n) + H.out_degree(n) <= 2
+
+    dead = [n for n in H.nodes if _is_dead(n)]
+    if not dead:
+        return H
+    frontier = set()
+    for n in dead:
+        frontier.update(H.predecessors(n))
+        frontier.update(H.successors(n))
+    frontier.difference_update(dead)
+    H.remove_nodes_from(dead)
+    while frontier:
+        newly = [n for n in frontier if _is_dead(n)]
+        if not newly:
+            break
+        next_frontier = set()
+        for n in newly:
+            next_frontier.update(H.predecessors(n))
+            next_frontier.update(H.successors(n))
+        next_frontier.difference_update(newly)
+        H.remove_nodes_from(newly)
+        frontier = next_frontier
+    return H
+
+
+def apply_highway_weights(G: nx.MultiDiGraph) -> nx.MultiDiGraph:
+    """Tag every edge of a *copy* of ``G`` with street-hierarchy run weights.
+
+    Each edge receives two attributes:
+
+    - ``run_multiplier`` (float): the class multiplier below, or
+      ``1e6`` when the edge is excluded from running (``access == "private"``,
+      ``foot == "no"``, or a motorway/trunk-class ``highway``).
+    - ``run_weight`` (float): ``length * run_multiplier`` (the edge ``length``
+      attribute in meters, or the segment length from the node ``x``/``y``
+      attributes when ``length`` is missing).
+
+    Multipliers: ``residential``/``tertiary``/``secondary``/``unclassified``/
+    ``living_street`` -> 1.0, ``primary`` -> 1.3, ``service``/``track`` ->
+    1.8, ``footway``/``path``/``pedestrian``/``steps`` -> 2.2; edges without
+    a recognized ``highway`` tag keep 1.0.  ``G`` is not modified.
+    """
+    H = G.copy()
+    for u, v, key, data in H.edges(keys=True, data=True):
+        highway = str(data.get("highway") or "").lower()
+        access = str(data.get("access") or "").lower()
+        foot = str(data.get("foot") or "").lower()
+        if (
+            access == "private"
+            or foot == "no"
+            or highway in _EXCLUDED_HIGHWAYS
+        ):
+            multiplier = _EXCLUDED_MULTIPLIER
+        else:
+            multiplier = _HIGHWAY_MULTIPLIERS.get(highway, 1.0)
+        length = data.get("length")
+        if length is None:
+            x1, y1 = float(H.nodes[u]["x"]), float(H.nodes[u]["y"])
+            x2, y2 = float(H.nodes[v]["x"]), float(H.nodes[v]["y"])
+            length = float(np.hypot(x2 - x1, y2 - y1))
+        data["run_multiplier"] = float(multiplier)
+        data["run_weight"] = float(multiplier) * float(length)
+    return H
+
+
 def _cache_key(place_name: str, center_latlon: Optional[tuple[float, float]], dist_m: Optional[float]) -> str:
     if center_latlon is not None:
         raw = f"point_{center_latlon[0]:.5f}_{center_latlon[1]:.5f}_{dist_m:g}m"
@@ -167,6 +295,7 @@ def load_osm_walk_network(
     dist_m: Optional[float] = None,
     center_latlon: Optional[tuple[float, float]] = None,
     cache_dir: str = "cache",
+    clean: bool = True,
 ) -> tuple[nx.MultiDiGraph, dict]:
     """Download (or load from cache) a walkable street network, projected to UTM.
 
@@ -182,6 +311,11 @@ def load_osm_walk_network(
         :func:`osmnx.graph_from_point` instead of the place query.
     cache_dir
         Directory for the GraphML cache so repeated runs are instant.
+    clean
+        When ``True`` (default) the projected network is passed through
+        :func:`prune_dead_ends` and :func:`apply_highway_weights` so the
+        router never detours into dead-end alleys and can prefer clean
+        runnable streets; set ``False`` for the raw projected graph.
         Note: OSMnx separately caches raw HTTP responses in its own
         `cache_folder` (default `./cache`, relative to the CWD), so a
         second run with no network still works as long as both caches
@@ -229,6 +363,10 @@ def load_osm_walk_network(
     transformer = pyproj.Transformer.from_crs(crs, "EPSG:4326", always_xy=True)
     G_proj.graph["transformer_to_latlon"] = transformer
 
+    if clean:
+        G_proj = prune_dead_ends(G_proj)
+        G_proj = apply_highway_weights(G_proj)
+
     metadata = {
         "crs": crs,
         "transformer_to_latlon": transformer,
@@ -237,6 +375,7 @@ def load_osm_walk_network(
         "dist_m": dist_m,
         "cache_file": str(cache_file),
         "source": source,
+        "clean": bool(clean),
         "n_nodes": G_proj.number_of_nodes(),
         "n_edges": G_proj.number_of_edges(),
     }

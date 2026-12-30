@@ -8,7 +8,14 @@ import pytest
 import shapely
 
 from dorado.models import TargetText
-from dorado.network import create_synthetic_grid, graph_to_edges_array, load_osm_walk_network
+from dorado.network import (
+    apply_highway_weights,
+    create_synthetic_grid,
+    graph_to_edges_array,
+    graph_to_edges_with_weights,
+    load_osm_walk_network,
+    prune_dead_ends,
+)
 from dorado.strokes import (
     ASPECT,
     available_digits,
@@ -165,6 +172,47 @@ class TestBuildTargetText:
             build_target_text("2027", 0.0, 0.0, -1.0)
 
 
+class TestDigitCorners:
+    """TargetText.digit_corners: per-digit key corner/end vertices in meters."""
+
+    def test_blocky_corners_populated(self):
+        tt = build_target_text("2027", center_x=10.0, center_y=20.0, digit_height_m=100.0, sample_step_m=50.0)
+        assert len(tt.digit_corners) == 4
+        for i, corners in enumerate(tt.digit_corners):
+            assert corners.dtype == np.float64
+            assert corners.ndim == 2 and corners.shape[1] == 2
+            assert 2 <= corners.shape[0] <= 9
+            # corners match the digit_strokes endpoints
+            np.testing.assert_allclose(corners[0], tt.digit_strokes[i][0], atol=1e-9)
+            np.testing.assert_allclose(corners[-1], tt.digit_strokes[i][-1], atol=1e-9)
+
+    def test_blocky_corner_values(self):
+        # "2027": x0 = 10 - 365/2 = -172.5, y0 = 20 - 50 = -30, A = 65 m
+        tt = build_target_text("2027", center_x=10.0, center_y=20.0, digit_height_m=100.0, sample_step_m=50.0)
+        expected_first = np.array(
+            [[-172.5, 70.0], [-107.5, 70.0], [-107.5, 20.0], [-172.5, 20.0], [-172.5, -30.0], [-107.5, -30.0]]
+        )
+        np.testing.assert_allclose(tt.digit_corners[0], expected_first, atol=1e-9)
+
+    def test_rounded_corners_are_simplified_key_points(self):
+        for ch in "027":
+            tt = build_target_text(ch, 0.0, 0.0, 100.0, variant="rounded")
+            corners = tt.digit_corners[0]
+            stroke_pts = tt.digit_strokes[0]
+            # dense rounded strokes are reduced to 4-9 key vertices, endpoints kept
+            assert 4 <= corners.shape[0] <= 9, (ch, corners.shape)
+            np.testing.assert_allclose(corners[0], stroke_pts[0], atol=1e-9)
+            np.testing.assert_allclose(corners[-1], stroke_pts[-1], atol=1e-9)
+
+    def test_corners_follow_rotation(self):
+        base = build_target_text("2027", 0.0, 0.0, 100.0, angle_deg=0.0, sample_step_m=50.0)
+        rot = build_target_text("2027", 0.0, 0.0, 100.0, angle_deg=37.5, sample_step_m=50.0)
+        th = math.radians(37.5)
+        R = np.array([[math.cos(th), -math.sin(th)], [math.sin(th), math.cos(th)]])
+        for cb, cr in zip(base.digit_corners, rot.digit_corners):
+            np.testing.assert_allclose(cr, (R @ cb.T).T, atol=1e-9)
+
+
 class TestSyntheticGrid:
     def test_default_grid_counts(self):
         G = create_synthetic_grid(width_m=4000.0, height_m=3000.0, block_size_m=100.0)
@@ -225,6 +273,136 @@ class TestSyntheticGrid:
         arr = graph_to_edges_array(G)
         assert arr.shape == (G.number_of_edges(), 2, 2)
         np.testing.assert_allclose(np.linalg.norm(arr[:, 1] - arr[:, 0], axis=1), 100.0, rtol=1e-12)
+
+
+class TestPruneDeadEnds:
+    def test_pristine_grid_is_unchanged(self):
+        G = create_synthetic_grid(width_m=1000.0, height_m=500.0, block_size_m=500.0)
+        H = prune_dead_ends(G)
+        assert set(H.nodes) == set(G.nodes)
+        assert H.number_of_edges() == G.number_of_edges()
+        # G itself was not modified (2x1 blocks -> 3x2 nodes, 14 directed edges)
+        assert G.number_of_nodes() == 6
+        assert G.number_of_edges() == 14
+
+    def test_dead_end_stub_removed(self):
+        G = create_synthetic_grid(width_m=1000.0, height_m=1000.0, block_size_m=500.0)
+        x0, y0 = G.nodes[0]["x"], G.nodes[0]["y"]
+        G.add_node(100, x=x0 + 50.0, y=y0 - 50.0)
+        G.add_edge(0, 100, length=70.710678, geometry=shapely.geometry.LineString([(x0, y0), (x0 + 50.0, y0 - 50.0)]))
+        G.add_edge(100, 0, length=70.710678, geometry=shapely.geometry.LineString([(x0 + 50.0, y0 - 50.0), (x0, y0)]))
+        grid_edges = G.number_of_edges() - 2
+        H = prune_dead_ends(G)
+        assert 100 not in H.nodes
+        assert set(H.nodes) == set(G.nodes) - {100}
+        assert H.number_of_edges() == grid_edges  # every grid street survives
+        # original graph untouched (copy semantics)
+        assert 100 in G.nodes
+
+    def test_iterative_peeling_of_stub_chain(self):
+        G = create_synthetic_grid(width_m=1000.0, height_m=1000.0, block_size_m=500.0)
+        x0, y0 = G.nodes[0]["x"], G.nodes[0]["y"]
+        G.add_node(100, x=x0 + 50.0, y=y0 - 50.0)
+        G.add_node(101, x=x0 + 100.0, y=y0 - 100.0)
+        G.add_edge(0, 100, length=70.710678, geometry=shapely.geometry.LineString([(x0, y0), (x0 + 50.0, y0 - 50.0)]))
+        G.add_edge(100, 0, length=70.710678, geometry=shapely.geometry.LineString([(x0 + 50.0, y0 - 50.0), (x0, y0)]))
+        G.add_edge(100, 101, length=70.710678, geometry=shapely.geometry.LineString([(x0 + 50.0, y0 - 50.0), (x0 + 100.0, y0 - 100.0)]))
+        G.add_edge(101, 100, length=70.710678, geometry=shapely.geometry.LineString([(x0 + 100.0, y0 - 100.0), (x0 + 50.0, y0 - 50.0)]))
+        H = prune_dead_ends(G)
+        # both chain links are cul-de-sacs and are peeled iteratively
+        assert not ({100, 101} & set(H.nodes))
+        assert set(H.nodes) == set(G.nodes) - {100, 101}
+        assert H.number_of_edges() == G.number_of_edges() - 4
+
+    def test_one_way_stub_removed(self):
+        G = create_synthetic_grid(width_m=500.0, height_m=500.0, block_size_m=500.0)
+        x0, y0 = G.nodes[0]["x"], G.nodes[0]["y"]
+        G.add_node(50, x=x0 + 25.0, y=y0)
+        G.add_edge(0, 50, length=25.0, geometry=shapely.geometry.LineString([(x0, y0), (x0 + 25.0, y0)]))
+        H = prune_dead_ends(G)
+        assert 50 not in H.nodes
+        assert set(H.nodes) == set(G.nodes) - {50}
+        assert H.number_of_edges() == G.number_of_edges() - 1
+
+
+def _add_edge_pair(G, u, v, x, y, **attrs):
+    """Bidirectional edge pair of length 100 m along the +x axis."""
+    G.add_edge(u, v, length=100.0, geometry=shapely.geometry.LineString([(x, y), (x + 100.0, y)]), **attrs)
+    G.add_edge(v, u, length=100.0, geometry=shapely.geometry.LineString([(x + 100.0, y), (x, y)]), **attrs)
+
+
+class TestHighwayWeights:
+    @staticmethod
+    def _weighted_street_line() -> tuple["nx.MultiDiGraph", list[tuple[int, int, float]]]:
+        import networkx as nx
+
+        G = nx.MultiDiGraph()
+        G.graph["crs"] = "local_metric"
+        for k in range(1, 15):
+            G.add_node(k, x=float(100.0 * (k - 1)), y=0.0)
+        cases = [
+            ((1, 2), {"highway": "residential"}, 1.0),
+            ((2, 3), {"highway": "primary"}, 1.3),
+            ((3, 4), {"highway": "motorway", "access": "no"}, 1e6),
+            ((4, 5), {"highway": "residential", "access": "private"}, 1e6),
+            ((5, 6), {"highway": "service"}, 1.8),
+            ((6, 7), {"highway": "footway", "foot": "no"}, 1e6),
+            ((7, 8), {"highway": "pedestrian"}, 2.2),
+            ((8, 9), {"highway": "track"}, 1.8),
+            ((9, 10), {"highway": "steps"}, 2.2),
+            ((10, 11), {"highway": "secondary"}, 1.0),
+            ((11, 12), {"highway": "tertiary"}, 1.0),
+            ((12, 13), {"highway": "living_street"}, 1.0),
+            ((13, 14), {}, 1.0),  # no recognized highway tag -> default multiplier
+        ]
+        expected: list[tuple[int, int, float]] = []
+        for i, ((u, v), tags, mult) in enumerate(cases):
+            _add_edge_pair(G, u, v, 100.0 * i, 0.0, **tags)
+            expected.append((u, v, mult))
+            expected.append((v, u, mult))
+        return G, expected
+
+    def test_run_weight_by_street_class(self):
+        G, expected = self._weighted_street_line()
+        H = apply_highway_weights(G)
+        assert isinstance(H, type(G))
+        assert H.number_of_nodes() == G.number_of_nodes()
+        for u, v, mult in expected:
+            for data in H.get_edge_data(u, v).values():
+                assert data["run_multiplier"] == mult, (u, v, data)
+                assert data["run_weight"] == pytest.approx(mult * 100.0)
+
+    def test_original_graph_not_modified(self):
+        G, _ = self._weighted_street_line()
+        apply_highway_weights(G)
+        for data in list(G.get_edge_data(1, 2).values()):
+            assert "run_weight" not in data and "run_multiplier" not in data
+
+    def test_weighted_edges_are_reflected_in_edges_with_weights(self):
+        G, _ = self._weighted_street_line()
+        H = apply_highway_weights(G)
+        edges_m, multipliers = graph_to_edges_with_weights(H)
+        assert edges_m.shape == (H.number_of_edges(), 2, 2)
+        assert multipliers.shape == (H.number_of_edges(),)
+        # per-edge multipliers in the same order as G.edges
+        per_edge = [float(d.get("run_multiplier", 1.0)) for _u, _v, _k, d in H.edges(keys=True, data=True)]
+        np.testing.assert_allclose(multipliers, np.array(per_edge, dtype=np.float64))
+
+
+class TestGraphToEdgesWithWeights:
+    def test_default_multipliers_on_unweighted_graph(self):
+        G = create_synthetic_grid(width_m=2000.0, height_m=1000.0, block_size_m=500.0)
+        edges_m, multipliers = graph_to_edges_with_weights(G)
+        np.testing.assert_array_equal(edges_m, graph_to_edges_array(G))
+        assert multipliers.shape == (G.number_of_edges(),)
+        np.testing.assert_allclose(multipliers, 1.0)
+
+    def test_empty_graph(self):
+        import networkx as nx
+
+        edges_m, multipliers = graph_to_edges_with_weights(nx.MultiDiGraph())
+        assert edges_m.shape == (0, 2, 2)
+        assert multipliers.shape == (0,)
 
 
 def _cache_files() -> list[Path]:
