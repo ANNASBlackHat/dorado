@@ -436,7 +436,7 @@ def search_candidates(
     field: StreetField,
     text: str,
     build_target_fn: Callable[..., TargetText],
-    sizes_m: Sequence[float] = (250.0, 350.0, 450.0, 600.0),
+    sizes_m: Sequence[float] = (400.0, 500.0, 600.0),
     angles_deg: Sequence[float] = (
         -12.0,
         -9.0,
@@ -458,7 +458,10 @@ def search_candidates(
     keyword variant) to obtain a target centered in local metric coordinates.
     Each candidate is scored by the fast nearest-pixel rough score, then
     greedy non-maximum suppression is applied on candidate center coordinates
-    using ``nms_radius_m``. Results are sorted by descending ``rough_score``.
+    using ``nms_radius_m`` independently within each requested size. Up to
+    ``ceil(top_k / len(sizes_m))`` candidates are kept per size and merged
+    round-robin so smaller sizes cannot crowd out larger ones. Results are
+    sorted by descending ``rough_score``.
     """
     if step_m <= 0:
         raise ValueError("step_m must be positive")
@@ -557,24 +560,48 @@ def search_candidates(
     # Stable descending sort by rough score.
     order = np.argsort(-rough_all, kind="stable")
 
-    selected: list[int] = []
-    acc_x: list[float] = []
-    acc_y: list[float] = []
+    per_size_k = max(1, int(math.ceil(top_k / len(sizes))))
     radius_sq = float(nms_radius_m) ** 2
 
-    for idx in order:
+    def _nms_for_size(indices: np.ndarray) -> list[int]:
+        chosen: list[int] = []
+        acc_x: list[float] = []
+        acc_y: list[float] = []
+        for idx in indices:
+            if len(chosen) >= per_size_k:
+                break
+            x = float(cx_all[idx])
+            y = float(cy_all[idx])
+            if acc_x:
+                dx = np.asarray(acc_x) - x
+                dy = np.asarray(acc_y) - y
+                if np.any(dx * dx + dy * dy < radius_sq - 1e-9):
+                    continue
+            chosen.append(int(idx))
+            acc_x.append(x)
+            acc_y.append(y)
+        return chosen
+
+    per_size_lists: list[list[int]] = []
+    seen_sizes: list[float] = []
+    for size in sizes:
+        if size in seen_sizes:
+            continue
+        seen_sizes.append(size)
+        size_indices = order[size_all[order] == size]
+        per_size_lists.append(_nms_for_size(size_indices))
+
+    # Merge round-robin across sizes so each requested size is fairly
+    # represented before trimming to top_k.
+    selected: list[int] = []
+    for rank in range(per_size_k):
+        for size_list in per_size_lists:
+            if rank < len(size_list):
+                selected.append(size_list[rank])
+                if len(selected) >= top_k:
+                    break
         if len(selected) >= top_k:
             break
-        x = float(cx_all[idx])
-        y = float(cy_all[idx])
-        if acc_x:
-            dx = np.asarray(acc_x) - x
-            dy = np.asarray(acc_y) - y
-            if np.any(dx * dx + dy * dy < radius_sq - 1e-9):
-                continue
-        selected.append(int(idx))
-        acc_x.append(x)
-        acc_y.append(y)
 
     selected.sort(key=lambda i: -float(rough_all[i]))
 

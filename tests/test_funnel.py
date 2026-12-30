@@ -248,7 +248,7 @@ def test_build_street_field_edge_weights_prefers_main_streets_over_alleys():
     assert field.dist_transform.min() == pytest.approx(0.0)
 
 
-def test_search_candidates_uses_v2_defaults():
+def test_search_candidates_uses_v3_defaults():
     edges = _make_grid_edges(spacing_m=100.0, n_lines=11)
     field = build_street_field(edges)
     assert field.pixel_size_m == pytest.approx(10.0)
@@ -256,15 +256,54 @@ def test_search_candidates_uses_v2_defaults():
     candidates = search_candidates(field, "H", _build_h_target, top_k=12)
     assert 0 < len(candidates) <= 12
 
-    default_sizes = {250.0, 350.0, 450.0, 600.0}
+    default_sizes = {400.0, 500.0, 600.0}
     default_angles = {-12.0, -9.0, -6.0, -3.0, 0.0, 3.0, 6.0, 9.0, 12.0}
     assert {c.digit_height_m for c in candidates} <= default_sizes
+    assert {c.digit_height_m for c in candidates} == default_sizes
     assert {c.angle_deg for c in candidates} <= default_angles
 
     scores = [c.rough_score for c in candidates]
     assert scores == sorted(scores, reverse=True)
     for i in range(len(candidates)):
         for j in range(i + 1, len(candidates)):
+            if candidates[i].digit_height_m != candidates[j].digit_height_m:
+                continue
             dx = candidates[i].center_x - candidates[j].center_x
             dy = candidates[i].center_y - candidates[j].center_y
             assert np.hypot(dx, dy) >= 250.0 - 1e-6
+
+
+def test_search_candidates_keeps_best_candidates_per_size():
+    edges = _make_grid_edges(spacing_m=100.0, n_lines=11)
+    field = build_street_field(edges, pixel_size_m=15.0, padding_m=200.0)
+
+    candidates = search_candidates(
+        field,
+        "H",
+        _build_h_target,
+        sizes_m=(400.0, 500.0, 600.0),
+        angles_deg=(0.0,),
+        step_m=100.0,
+        top_k=9,
+        nms_radius_m=300.0,
+    )
+
+    assert len(candidates) == 9
+    size_counts = {
+        size: sum(c.digit_height_m == pytest.approx(size) for c in candidates)
+        for size in (400.0, 500.0, 600.0)
+    }
+    assert size_counts == {400.0: 3, 500.0: 3, 600.0: 3}
+
+    scores = [c.rough_score for c in candidates]
+    assert scores == sorted(scores, reverse=True)
+
+    # NMS is applied within each size; candidates of different sizes may be
+    # closer than nms_radius_m to each other.
+    for i in range(len(candidates)):
+        for j in range(i + 1, len(candidates)):
+            if candidates[i].digit_height_m != candidates[j].digit_height_m:
+                continue
+            dx = candidates[i].center_x - candidates[j].center_x
+            dy = candidates[i].center_y - candidates[j].center_y
+            assert np.hypot(dx, dy) >= 300.0 - 1e-6
