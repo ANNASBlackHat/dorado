@@ -90,8 +90,9 @@ def _normalize_rows(vecs: np.ndarray) -> np.ndarray:
 
 def build_street_field(
     edges_m: np.ndarray,
-    pixel_size_m: float = 15.0,
+    pixel_size_m: float = 10.0,
     padding_m: float = 200.0,
+    edge_weights: np.ndarray | None = None,
 ) -> StreetField:
     """Rasterize street segments and build distance + orientation fields.
 
@@ -104,6 +105,15 @@ def build_street_field(
         Raster resolution in meters.
     padding_m:
         Empty margin added around the street bounds on every side.
+    edge_weights:
+        Optional array of shape ``(E,)`` giving street-class weights. ``1.0``
+        marks main/residential streets and values ``> 1.0`` mark alleys or
+        footways. Weights act as effective distance penalties: distances to a
+        street of weight ``w`` are multiplied by ``w`` and streets with
+        ``w > 1`` carry an additional ``(w - 1) * pixel_size_m`` offset so
+        main streets are always preferred over alleys, including on-street.
+        When omitted, every segment has weight ``1.0`` and the distance field
+        is the plain Euclidean distance transform.
     """
     edges = np.asarray(edges_m, dtype=np.float64)
     if edges.ndim != 3 or edges.shape[1:] != (2, 2):
@@ -116,6 +126,16 @@ def build_street_field(
         raise ValueError("padding_m must be non-negative")
     if not np.all(np.isfinite(edges)):
         raise ValueError("edges_m must contain finite coordinates")
+
+    weight_arr: np.ndarray | None = None
+    if edge_weights is not None:
+        weight_arr = np.asarray(edge_weights, dtype=np.float64)
+        if weight_arr.shape != (edges.shape[0],):
+            raise ValueError("edge_weights must have shape (E,)")
+        if not np.all(np.isfinite(weight_arr)):
+            raise ValueError("edge_weights must contain finite values")
+        if np.any(weight_arr <= 0):
+            raise ValueError("edge_weights must be positive")
 
     p0 = edges[:, 0, :]
     p1 = edges[:, 1, :]
@@ -142,6 +162,7 @@ def build_street_field(
     flat_indices: list[np.ndarray] = []
     dxs: list[np.ndarray] = []
     dys: list[np.ndarray] = []
+    weis: list[np.ndarray] = []
 
     for i in range(edges.shape[0]):
         x0, y0 = p0[i]
@@ -166,38 +187,83 @@ def build_street_field(
             uy = 0.0
         dxs.append(np.full(n, ux, dtype=np.float64))
         dys.append(np.full(n, uy, dtype=np.float64))
+        if weight_arr is not None:
+            weis.append(np.full(n, weight_arr[i], dtype=np.float64))
 
     all_flat = np.concatenate(flat_indices)
     all_cos = np.concatenate(dxs)
     all_sin = np.concatenate(dys)
 
-    # First segment touching a pixel defines that pixel's orientation.
-    unique_flat, first_idx = np.unique(all_flat, return_index=True)
-
     n_pix = height * width
-    street_mask = np.zeros(n_pix, dtype=bool)
     cos_grid = np.zeros(n_pix, dtype=np.float64)
     sin_grid = np.zeros(n_pix, dtype=np.float64)
-    street_mask[unique_flat] = True
-    cos_grid[unique_flat] = all_cos[first_idx]
-    sin_grid[unique_flat] = all_sin[first_idx]
 
-    street_mask = street_mask.reshape(height, width)
-    cos_grid = cos_grid.reshape(height, width)
-    sin_grid = sin_grid.reshape(height, width)
+    if weight_arr is None:
+        # First segment touching a pixel defines that pixel's orientation.
+        unique_flat, first_idx = np.unique(all_flat, return_index=True)
+        street_mask = np.zeros(n_pix, dtype=bool)
+        street_mask[unique_flat] = True
+        cos_grid[unique_flat] = all_cos[first_idx]
+        sin_grid[unique_flat] = all_sin[first_idx]
 
-    # Distance in pixels to nearest street pixel, plus its indices.
-    dist_px, indices = ndimage.distance_transform_edt(
-        ~street_mask, return_indices=True
-    )
-    nearest_rows = indices[0]
-    nearest_cols = indices[1]
+        street_mask = street_mask.reshape(height, width)
+        cos_grid = cos_grid.reshape(height, width)
+        sin_grid = sin_grid.reshape(height, width)
+
+        # Distance in pixels to nearest street pixel, plus its indices.
+        dist_px, indices = ndimage.distance_transform_edt(
+            ~street_mask, return_indices=True
+        )
+        nearest_rows = indices[0]
+        nearest_cols = indices[1]
+        dist_transform = (dist_px * pixel_size_m).astype(np.float32)
+    else:
+        all_weights = np.concatenate(weis)
+        # Group samples by pixel, keeping the lowest weight (then earliest
+        # segment) as the pixel's representative street class and orientation.
+        sorter = np.lexsort(
+            (np.arange(all_flat.size, dtype=np.intp), all_weights, all_flat)
+        )
+        sorted_flat = all_flat[sorter]
+        sorted_weights = all_weights[sorter]
+        unique_flat, first_pos = np.unique(sorted_flat, return_index=True)
+        chosen_idx = sorter[first_pos]
+        pixel_weights = sorted_weights[first_pos]
+
+        cos_grid[unique_flat] = all_cos[chosen_idx]
+        sin_grid[unique_flat] = all_sin[chosen_idx]
+        cos_grid = cos_grid.reshape(height, width)
+        sin_grid = sin_grid.reshape(height, width)
+        weight_grid = np.full(n_pix, np.inf, dtype=np.float64)
+        weight_grid[unique_flat] = pixel_weights
+        weight_grid = weight_grid.reshape(height, width)
+
+        # Weighted (effective) distance transform: evaluate a Euclidean
+        # distance transform per distinct street weight, then take the
+        # best-penalised street class for every pixel.
+        best_eff = np.full((height, width), np.inf, dtype=np.float64)
+        nearest_rows = np.zeros((height, width), dtype=np.intp)
+        nearest_cols = np.zeros((height, width), dtype=np.intp)
+        for w in np.unique(pixel_weights):
+            wf = float(w)
+            group_mask = weight_grid == w
+            dist_px, indices = ndimage.distance_transform_edt(
+                ~group_mask, return_indices=True
+            )
+            eff = (wf * dist_px + (wf - 1.0)) * pixel_size_m
+            better = eff < best_eff
+            if not np.any(better):
+                continue
+            best_eff[better] = eff[better]
+            nearest_rows[better] = indices[0][better]
+            nearest_cols[better] = indices[1][better]
+        dist_transform = best_eff.astype(np.float32)
 
     dir_cos = cos_grid[nearest_rows, nearest_cols].astype(np.float32)
     dir_sin = sin_grid[nearest_rows, nearest_cols].astype(np.float32)
 
     return StreetField(
-        dist_transform=(dist_px * pixel_size_m).astype(np.float32),
+        dist_transform=dist_transform,
         dir_cos=dir_cos,
         dir_sin=dir_sin,
         origin_x=float(origin_x),
@@ -370,11 +436,21 @@ def search_candidates(
     field: StreetField,
     text: str,
     build_target_fn: Callable[..., TargetText],
-    sizes_m: Sequence[float] = (700.0, 800.0, 950.0),
-    angles_deg: Sequence[float] = (-8.0, 0.0, 8.0),
+    sizes_m: Sequence[float] = (250.0, 350.0, 450.0, 600.0),
+    angles_deg: Sequence[float] = (
+        -12.0,
+        -9.0,
+        -6.0,
+        -3.0,
+        0.0,
+        3.0,
+        6.0,
+        9.0,
+        12.0,
+    ),
     step_m: float = 100.0,
     top_k: int = 50,
-    nms_radius_m: float = 300.0,
+    nms_radius_m: float = 250.0,
 ) -> list[PlacementCandidate]:
     """Sweep placements over ``field`` and return top NMS-filtered candidates.
 

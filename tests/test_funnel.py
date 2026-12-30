@@ -208,3 +208,63 @@ def test_search_candidates_respects_top_k_and_multi_size_angles():
         nms_radius_m=10000.0,
     )
     assert len(one) == 1
+
+
+def test_build_street_field_edge_weights_prefers_main_streets_over_alleys():
+    main_edges = _make_grid_edges(spacing_m=100.0, n_lines=11)
+    alley_edges = main_edges + np.array([2000.0, 0.0])
+    edges = np.vstack([main_edges, alley_edges])
+    weights = np.concatenate(
+        [
+            np.ones(main_edges.shape[0], dtype=np.float64),
+            np.full(alley_edges.shape[0], 2.5, dtype=np.float64),
+        ]
+    )
+
+    field = build_street_field(
+        edges, pixel_size_m=10.0, padding_m=200.0, edge_weights=weights
+    )
+
+    # On-street main grid pixels cost zero; alleys carry the weight penalty.
+    assert float(field.sample_distance(500.0, 500.0)) == pytest.approx(0.0)
+    assert float(field.sample_distance(2500.0, 500.0)) > 0.0
+
+    target = _build_h_target("H", 400.0)
+    main_placed = _make_target_text(
+        "H",
+        target.all_points + np.array([500.0, 500.0]),
+        target.tangent_vectors,
+    )
+    alley_placed = _make_target_text(
+        "H",
+        target.all_points + np.array([2500.0, 500.0]),
+        target.tangent_vectors,
+    )
+    main_rough, main_dist, _ = score_placement_rough(field, main_placed)
+    alley_rough, alley_dist, _ = score_placement_rough(field, alley_placed)
+
+    assert main_dist > alley_dist
+    assert main_rough > alley_rough
+    assert field.dist_transform.min() == pytest.approx(0.0)
+
+
+def test_search_candidates_uses_v2_defaults():
+    edges = _make_grid_edges(spacing_m=100.0, n_lines=11)
+    field = build_street_field(edges)
+    assert field.pixel_size_m == pytest.approx(10.0)
+
+    candidates = search_candidates(field, "H", _build_h_target, top_k=12)
+    assert 0 < len(candidates) <= 12
+
+    default_sizes = {250.0, 350.0, 450.0, 600.0}
+    default_angles = {-12.0, -9.0, -6.0, -3.0, 0.0, 3.0, 6.0, 9.0, 12.0}
+    assert {c.digit_height_m for c in candidates} <= default_sizes
+    assert {c.angle_deg for c in candidates} <= default_angles
+
+    scores = [c.rough_score for c in candidates]
+    assert scores == sorted(scores, reverse=True)
+    for i in range(len(candidates)):
+        for j in range(i + 1, len(candidates)):
+            dx = candidates[i].center_x - candidates[j].center_x
+            dy = candidates[i].center_y - candidates[j].center_y
+            assert np.hypot(dx, dy) >= 250.0 - 1e-6
