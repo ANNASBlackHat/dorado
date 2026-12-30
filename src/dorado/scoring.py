@@ -7,6 +7,22 @@ from scipy.spatial import cKDTree
 
 from dorado.models import RouteCandidate, RoutedDigit, ScoreBreakdown, TargetText
 
+_W_COVERAGE = 0.30
+_W_EXCESS = 0.30
+_W_DIRECTION = 0.20
+_W_WORST_DIGIT = 0.20
+_REJECTION_GATE_COV = 0.5
+_REJECTION_GATE_LEN_RATIO = 2.5
+_REJECTION_PENALTY = 0.5
+
+
+def _polyline_length(coords: np.ndarray) -> float:
+    """Return total Euclidean arc length of a 2D polyline."""
+    pts = np.asarray(coords, dtype=np.float64)
+    if pts.ndim != 2 or pts.shape[0] < 2:
+        return 0.0
+    return float(np.sum(np.linalg.norm(np.diff(pts, axis=0), axis=1)))
+
 
 def _resample_polyline(coords: np.ndarray, step_m: float = 20.0) -> np.ndarray:
     """Resample a 2D polyline at roughly uniform arc-length intervals."""
@@ -76,6 +92,27 @@ def _direction_alignment(
     return float(np.clip(np.mean(dots), 0.0, 1.0))
 
 
+def _straightness_score(coords: np.ndarray) -> float:
+    """Measure low-turn simplicity in [0, 1] (1.0 = straight, lower = jagged)."""
+    pts = np.asarray(coords, dtype=np.float64)
+    if pts.ndim != 2 or pts.shape[0] < 3:
+        return 1.0
+
+    vecs = np.diff(pts, axis=0)
+    lens = np.linalg.norm(vecs, axis=1)
+    valid = lens > 1e-9
+    vecs = vecs[valid]
+    lens = lens[valid]
+    if vecs.shape[0] < 2:
+        return 1.0
+
+    unit = vecs / lens[:, None]
+    dots = np.sum(unit[:-1] * unit[1:], axis=1)
+    dots = np.clip(dots, -1.0, 1.0)
+    turn_angles = np.arccos(dots)
+    return float(np.clip(1.0 - np.mean(turn_angles) / np.pi, 0.0, 1.0))
+
+
 def score_route(
     target: TargetText,
     routed_digits: list[RoutedDigit],
@@ -84,13 +121,18 @@ def score_route(
     """Compute the 4-component shape score for a routed candidate.
 
     Components:
-        - coverage (weight 0.35): fraction of target sample points within
+        - coverage (weight 0.30): fraction of target sample points within
           ``match_threshold_m`` of the routed path.
-        - excess (weight 0.25): fraction of resampled routed path points within
+        - excess (weight 0.30): fraction of resampled routed path points within
           ``match_threshold_m`` of the target strokes.
-        - direction (weight 0.15): mean |dot(route_tangent, nearest_target_tangent)|.
-        - worst_digit (weight 0.25): minimum per-digit normalized score across
+        - direction (weight 0.20): combination of tangent direction alignment
+          and straightness/low-turn simplicity.
+        - worst_digit (weight 0.20): minimum per-digit normalized score across
           all digits in ``target.digit_strokes``.
+
+    Rejection gate:
+        If any digit has ``coverage < 0.5`` or ``length_m > 2.5 * target_len``,
+        ``total_score`` is multiplied by ``0.5``.
     """
     n_digits = len(target.digit_strokes)
     total_distance_m = float(sum(rd.length_m for rd in routed_digits))
@@ -109,6 +151,10 @@ def score_route(
     per_digit_scores: list[float] = []
     all_resampled_pts: list[np.ndarray] = []
     all_resampled_tan: list[np.ndarray] = []
+    straightness_scores: list[float] = []
+    rejected = False
+
+    norm_denom = _W_COVERAGE + _W_EXCESS + _W_DIRECTION
 
     for i, t_pts in enumerate(target.digit_strokes):
         t_pts = np.asarray(t_pts, dtype=np.float64)
@@ -120,11 +166,13 @@ def score_route(
 
         if i >= len(routed_digits) or routed_digits[i].coords_m.shape[0] == 0:
             per_digit_scores.append(0.0)
+            rejected = True
             continue
 
         r_pts = _resample_polyline(routed_digits[i].coords_m, step_m=20.0)
         if r_pts.shape[0] == 0 or t_pts.shape[0] == 0:
             per_digit_scores.append(0.0)
+            rejected = True
             continue
 
         r_tan = _compute_tangents(r_pts)
@@ -139,9 +187,18 @@ def score_route(
 
         cov_i = float(np.mean(d_t_to_r <= match_threshold_m))
         exc_i = float(np.mean(d_r_to_t <= match_threshold_m))
-        dir_i = _direction_alignment(r_pts, r_tan, t_tree, t_tan)
+        dir_align_i = _direction_alignment(r_pts, r_tan, t_tree, t_tan)
+        straight_i = _straightness_score(routed_digits[i].coords_m)
+        straightness_scores.append(straight_i)
+        dir_i = 0.75 * dir_align_i + 0.25 * straight_i
 
-        digit_score = (0.35 * cov_i + 0.25 * exc_i + 0.15 * dir_i) / 0.75
+        target_len_i = _polyline_length(t_pts)
+        if cov_i < _REJECTION_GATE_COV:
+            rejected = True
+        if target_len_i > 1e-6 and routed_digits[i].length_m > _REJECTION_GATE_LEN_RATIO * target_len_i:
+            rejected = True
+
+        digit_score = (_W_COVERAGE * cov_i + _W_EXCESS * exc_i + _W_DIRECTION * dir_i) / norm_denom
         per_digit_scores.append(float(np.clip(digit_score, 0.0, 1.0)))
 
     if not all_resampled_pts or target.all_points.shape[0] == 0:
@@ -168,16 +225,23 @@ def score_route(
 
     coverage = float(np.mean(d_t_to_r_all <= match_threshold_m))
     excess = float(np.mean(d_r_to_t_all <= match_threshold_m))
-    direction = _direction_alignment(concat_r_pts, concat_r_tan, t_tree_all, target_tan)
+    dir_align = _direction_alignment(concat_r_pts, concat_r_tan, t_tree_all, target_tan)
+    mean_straight = float(np.mean(straightness_scores)) if straightness_scores else 1.0
+    direction = float(np.clip(0.75 * dir_align + 0.25 * mean_straight, 0.0, 1.0))
     worst_digit = float(min(per_digit_scores)) if per_digit_scores else 0.0
 
     total_score = float(
         np.clip(
-            0.35 * coverage + 0.25 * excess + 0.15 * direction + 0.25 * worst_digit,
+            _W_COVERAGE * coverage
+            + _W_EXCESS * excess
+            + _W_DIRECTION * direction
+            + _W_WORST_DIGIT * worst_digit,
             0.0,
             1.0,
         )
     )
+    if rejected:
+        total_score *= _REJECTION_PENALTY
 
     return ScoreBreakdown(
         coverage=coverage,
@@ -204,8 +268,8 @@ def _distance_tie_key(
 
 def rank_candidates(
     candidates: list[RouteCandidate],
-    min_dist_m: float = 6000.0,
-    max_dist_m: float = 16000.0,
+    min_dist_m: float = 3500.0,
+    max_dist_m: float = 15000.0,
 ) -> list[RouteCandidate]:
     """Rank candidates primarily by shape score, tie-breaking by distance range.
 
