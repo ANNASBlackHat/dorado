@@ -18,22 +18,36 @@ from dorado.funnel import build_street_field, search_candidates
 from dorado.models import RouteCandidate
 from dorado.network import (
     create_synthetic_grid,
-    graph_to_edges_array,
+    graph_to_edges_with_weights,
     load_osm_walk_network,
 )
 from dorado.render import export_gpx, render_debug_overlay, render_strava_preview
 from dorado.router import route_target_on_graph
 from dorado.scoring import rank_candidates
+from dorado.search import search_expanding_radius
 from dorado.strokes import build_target_text
 
 
 def _attach_latlon(candidate: RouteCandidate, transformer) -> RouteCandidate:
-    """Convert routed digit metric coordinates to (lat, lon) for GPX export."""
+    """Convert routed digit + connector metric coordinates to (lat, lon) for GPX export."""
     if transformer is None or not candidate.routed_digits:
         return candidate
-    all_xy = np.vstack([rd.coords_m for rd in candidate.routed_digits if rd.coords_m.size > 0])
-    if all_xy.size == 0:
+    parts: list[np.ndarray] = []
+    conn_idx = 0
+    first_digit = True
+    for rd in candidate.routed_digits:
+        if rd.coords_m.size == 0:
+            continue
+        if not first_digit and conn_idx < len(candidate.connector_coords_m):
+            c = candidate.connector_coords_m[conn_idx]
+            conn_idx += 1
+            if c.size > 0:
+                parts.append(c)
+        parts.append(rd.coords_m)
+        first_digit = False
+    if not parts:
         return candidate
+    all_xy = np.vstack(parts)
     lon, lat = transformer.transform(all_xy[:, 0], all_xy[:, 1])
     latlon = np.column_stack([lat, lon])
     return replace(candidate, coords_latlon=latlon)
@@ -43,11 +57,12 @@ def run_pipeline(
     G,
     edges_m: np.ndarray,
     out_dir: Path,
+    edge_weights: np.ndarray | None = None,
     text: str = "2027",
-    sizes_m: tuple[float, ...] = (700.0, 800.0, 950.0),
-    angles_deg: tuple[float, ...] = (-8.0, 0.0, 8.0),
+    sizes_m: tuple[float, ...] = (400.0, 500.0, 600.0),
+    angles_deg: tuple[float, ...] = (-12.0, -9.0, -6.0, -3.0, 0.0, 3.0, 6.0, 9.0, 12.0),
     step_m: float = 120.0,
-    top_k_rough: int = 20,
+    top_k_rough: int = 25,
     top_k_final: int = 5,
     transformer=None,
     label: str = "run",
@@ -55,7 +70,7 @@ def run_pipeline(
     out_dir.mkdir(parents=True, exist_ok=True)
     t0 = time.perf_counter()
 
-    field = build_street_field(edges_m, pixel_size_m=15.0)
+    field = build_street_field(edges_m, pixel_size_m=10.0, edge_weights=edge_weights)
     t_field = time.perf_counter() - t0
     print(f"[{label}] Built street field ({field.dist_transform.shape}) in {t_field:.2f}s")
 
@@ -91,7 +106,7 @@ def run_pipeline(
         targets_by_idx[id(cand)] = target
         routed.append(cand)
 
-    ranked = rank_candidates(routed, min_dist_m=6000.0, max_dist_m=16000.0)
+    ranked = rank_candidates(routed, min_dist_m=3500.0, max_dist_m=15000.0)
     print(
         f"[{label}] Routed & ranked {len(ranked)} candidates in {time.perf_counter() - t2:.2f}s"
     )
@@ -140,21 +155,48 @@ def main() -> None:
         default="Yogyakarta, Indonesia",
         help="OSM place name (default: Yogyakarta, Indonesia)",
     )
+    parser.add_argument("--lat", type=float, default=None, help="Center latitude for expanding-radius search")
+    parser.add_argument("--lon", type=float, default=None, help="Center longitude for expanding-radius search")
+    parser.add_argument("--start-radius-km", type=float, default=7.0, help="Initial search radius in km (default: 7.0)")
+    parser.add_argument("--step-radius-km", type=float, default=3.0, help="Radius expansion step in km (default: 3.0)")
+    parser.add_argument("--max-radius-km", type=float, default=None, help="Optional maximum radius in km (default cap: 25 km)")
+    parser.add_argument("--min-score", type=float, default=0.78, help="Target shape score for early stop (default: 0.78)")
+    parser.add_argument("--target-count", type=int, default=3, help="Good candidates needed for early stop (default: 3)")
     args = parser.parse_args()
 
     slug = "".join(c if c.isalnum() else "_" for c in args.text)
+
+    if (args.lat is None) != (args.lon is None):
+        parser.error("--lat and --lon must be provided together")
+
+    if args.lat is not None and args.lon is not None:
+        out_dir = Path(f"outputs/near_{args.lat:.4f}_{args.lon:.4f}_{slug}")
+        search_expanding_radius(
+            lat=args.lat,
+            lon=args.lon,
+            text=args.text,
+            out_dir=out_dir,
+            start_radius_km=args.start_radius_km,
+            step_radius_km=args.step_radius_km,
+            max_radius_km=args.max_radius_km,
+            min_score=args.min_score,
+            target_count=args.target_count,
+        )
+        return
+
     syn_dir = Path("outputs/synthetic") if args.text == "2027" else Path(f"outputs/synthetic_{slug}")
     jogja_dir = Path("outputs/jogja") if args.text == "2027" else Path(f"outputs/jogja_{slug}")
 
     # 1. Synthetic grid test
     G_syn = create_synthetic_grid(width_m=5500.0, height_m=2500.0, block_size_m=100.0)
-    edges_syn = graph_to_edges_array(G_syn)
+    edges_syn, weights_syn = graph_to_edges_with_weights(G_syn)
     run_pipeline(
         G_syn,
         edges_syn,
         out_dir=syn_dir,
+        edge_weights=weights_syn,
         text=args.text,
-        sizes_m=(800.0,),
+        sizes_m=(400.0, 600.0),
         angles_deg=(0.0,),
         step_m=100.0,
         top_k_rough=5,
@@ -170,16 +212,17 @@ def main() -> None:
     print(
         f"[jogja] Loaded {meta['n_nodes']} nodes, {meta['n_edges']} edges (source={meta['source']})"
     )
-    edges_jogja = graph_to_edges_array(G_jogja)
+    edges_jogja, weights_jogja = graph_to_edges_with_weights(G_jogja)
     run_pipeline(
         G_jogja,
         edges_jogja,
         out_dir=jogja_dir,
+        edge_weights=weights_jogja,
         text=args.text,
-        sizes_m=(700.0, 800.0, 950.0),
-        angles_deg=(-6.0, 0.0, 6.0),
-        step_m=150.0,
-        top_k_rough=20,
+        sizes_m=(400.0, 500.0, 600.0),
+        angles_deg=(-12.0, -9.0, -6.0, -3.0, 0.0, 3.0, 6.0, 9.0, 12.0),
+        step_m=120.0,
+        top_k_rough=25,
         top_k_final=5,
         transformer=meta["transformer_to_latlon"],
         label="jogja",

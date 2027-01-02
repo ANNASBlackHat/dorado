@@ -43,6 +43,34 @@ Outputs (Strava PNGs, debug overlays, GPX 1.1 tracks, and `summary.txt`) are wri
 ### CLI Options
 
 ```bash
+# Search a whole city/place
 .venv/bin/python scripts/run_prototype.py --text 2027 --place "Yogyakarta, Indonesia"
-.venv/bin/python scripts/run_prototype.py --skip-jogja   # synthetic grid only
+
+# Search outward in concentric rings from a home coordinate (stops early once target-count routes >= min-score are found)
+.venv/bin/python scripts/run_prototype.py \
+  --text 2027 \
+  --lat -7.768093 --lon 110.423117 \
+  --start-radius-km 7 \
+  --step-radius-km 3 \
+  --max-radius-km 16 \
+  --min-score 0.78 \
+  --target-count 3
+
+# Synthetic grid verification only
+.venv/bin/python scripts/run_prototype.py --skip-jogja
+
+# Match an existing route screenshot onto nearby OSM streets
+.venv/bin/python scripts/match_screenshot.py path/to/screenshot.jpg --lat -7.8120 --lon 110.3632 --dist 3000
 ```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--text` | `2027` | Target text (`0`–`9`, `A`–`Z`) |
+| `--place` | `Yogyakarta, Indonesia` | OSM place name when `--lat`/`--lon` are omitted |
+| `--lat`, `--lon` | `None` | Center coordinate for expanding-radius search |
+| `--start-radius-km` | `7.0` | Initial search radius around `(lat, lon)` |
+| `--step-radius-km` | `3.0` | Ring expansion increment in km |
+| `--max-radius-km` | `None` (cap `25.0`) | Optional maximum search radius in km |
+| `--min-score` | `0.78` | Minimum shape score for early stopping |
+| `--target-count` | `3` | Number of passing routes needed before stopping |
+| `--skip-jogja` | `False` | Run synthetic grid check only |
