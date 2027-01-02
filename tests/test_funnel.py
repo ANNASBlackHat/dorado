@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pytest
 
@@ -271,6 +273,51 @@ def test_search_candidates_uses_v3_defaults():
             dx = candidates[i].center_x - candidates[j].center_x
             dy = candidates[i].center_y - candidates[j].center_y
             assert np.hypot(dx, dy) >= 250.0 - 1e-6
+
+
+def test_search_candidates_concentric_ring_filter():
+    edges = _make_grid_edges(spacing_m=100.0, n_lines=21)
+    field = build_street_field(edges, pixel_size_m=15.0, padding_m=200.0)
+
+    candidates = search_candidates(
+        field,
+        "H",
+        _build_h_target,
+        sizes_m=(400.0,),
+        angles_deg=(0.0,),
+        step_m=100.0,
+        top_k=50,
+        nms_radius_m=0.0,
+        center_xy=(2000.0, 1500.0),
+        min_radius_m=400.0,
+        max_radius_m=900.0,
+    )
+
+    assert len(candidates) > 0
+    assert all(isinstance(c, PlacementCandidate) for c in candidates)
+    for c in candidates:
+        dist = math.hypot(
+            c.center_x - 2000.0, c.center_y - 1500.0
+        )
+        assert 400.0 - 1e-6 <= dist <= 900.0 + 1e-6
+
+    # Without a ring filter, some valid center outside [400, 900] is reachable.
+    unfiltered = search_candidates(
+        field,
+        "H",
+        _build_h_target,
+        sizes_m=(400.0,),
+        angles_deg=(0.0,),
+        step_m=100.0,
+        top_k=50,
+        nms_radius_m=0.0,
+    )
+    unfiltered_dists = [
+        math.hypot(c.center_x - 2000.0, c.center_y - 1500.0) for c in unfiltered
+    ]
+    assert any(
+        d < 400.0 - 1e-6 or d > 900.0 + 1e-6 for d in unfiltered_dists
+    )
 
 
 def test_search_candidates_keeps_best_candidates_per_size():

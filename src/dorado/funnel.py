@@ -451,6 +451,9 @@ def search_candidates(
     step_m: float = 100.0,
     top_k: int = 50,
     nms_radius_m: float = 250.0,
+    center_xy: tuple[float, float] | None = None,
+    min_radius_m: float = 0.0,
+    max_radius_m: float | None = None,
 ) -> list[PlacementCandidate]:
     """Sweep placements over ``field`` and return top NMS-filtered candidates.
 
@@ -533,6 +536,20 @@ def search_candidates(
             grid_x, grid_y = np.meshgrid(xs, ys, indexing="xy")
             cx_flat = grid_x.ravel()
             cy_flat = grid_y.ravel()
+
+            if center_xy is not None:
+                ring_mask = (
+                    np.hypot(cx_flat - center_xy[0], cy_flat - center_xy[1])
+                    >= min_radius_m - 1e-9
+                )
+                if max_radius_m is not None:
+                    ring_mask &= np.hypot(
+                        cx_flat - center_xy[0], cy_flat - center_xy[1]
+                    ) <= max_radius_m + 1e-9
+                if not np.any(ring_mask):
+                    continue
+                cx_flat = cx_flat[ring_mask]
+                cy_flat = cy_flat[ring_mask]
 
             rough, dist_s, dir_s = _score_grid_batch(
                 field, rel_rot, tan_rot, cx_flat, cy_flat, dir_weight
