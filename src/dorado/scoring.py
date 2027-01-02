@@ -325,23 +325,42 @@ def score_route(
 
 
 def _distance_tie_key(
-    candidate: RouteCandidate, min_dist_m: float, max_dist_m: float
-) -> tuple[int, float, float]:
-    """Lower tuple is better: prefer distances inside [min_dist_m, max_dist_m]."""
+    candidate: RouteCandidate,
+    min_dist_m: float,
+    max_dist_m: float,
+    home_xy: tuple[float, float] | None = None,
+) -> tuple[int, float, float, float]:
+    """Lower tuple is better: prefer distances inside [min_dist_m, max_dist_m].
+
+    When ``home_xy`` is provided, Euclidean proximity of the placement center
+    to ``home_xy`` breaks ties ahead of the route-distance midpoint penalty.
+    """
     d = candidate.score.total_distance_m
     if min_dist_m <= d <= max_dist_m:
         midpoint = 0.5 * (min_dist_m + max_dist_m)
-        return (0, abs(d - midpoint), -candidate.score.total_score)
-    out_of_range = min(abs(d - min_dist_m), abs(d - max_dist_m))
-    return (1, out_of_range, -candidate.score.total_score)
+        dist_rank = 0
+        dist_penalty = abs(d - midpoint)
+    else:
+        dist_rank = 1
+        dist_penalty = min(abs(d - min_dist_m), abs(d - max_dist_m))
+
+    if home_xy is not None:
+        hx, hy = home_xy
+        home_dist = float(
+            np.hypot(candidate.placement.center_x - hx, candidate.placement.center_y - hy)
+        )
+        return (dist_rank, home_dist, dist_penalty, -candidate.score.total_score)
+
+    return (dist_rank, 0.0, dist_penalty, -candidate.score.total_score)
 
 
 def _rank_group(
     candidates: list[RouteCandidate],
     min_dist_m: float,
     max_dist_m: float,
+    home_xy: tuple[float, float] | None = None,
 ) -> list[RouteCandidate]:
-    """Sort a homogeneous group by shape score with distance tie-breaking."""
+    """Sort a homogeneous group by shape score with distance and home tie-breaking."""
     if len(candidates) <= 1:
         return list(candidates)
 
@@ -354,13 +373,13 @@ def _rank_group(
         if group_leader_score - cand.score.total_score <= 0.02:
             group.append(cand)
         else:
-            group.sort(key=lambda c: _distance_tie_key(c, min_dist_m, max_dist_m))
+            group.sort(key=lambda c: _distance_tie_key(c, min_dist_m, max_dist_m, home_xy))
             ranked.extend(group)
             group = [cand]
             group_leader_score = cand.score.total_score
 
     if group:
-        group.sort(key=lambda c: _distance_tie_key(c, min_dist_m, max_dist_m))
+        group.sort(key=lambda c: _distance_tie_key(c, min_dist_m, max_dist_m, home_xy))
         ranked.extend(group)
 
     return ranked
@@ -370,18 +389,21 @@ def rank_candidates(
     candidates: list[RouteCandidate],
     min_dist_m: float = 3500.0,
     max_dist_m: float = 15000.0,
+    home_xy: tuple[float, float] | None = None,
 ) -> list[RouteCandidate]:
     """Rank non-rejected candidates ahead of rejected ones, then by score.
 
     Within each group, candidates whose ``total_score`` falls within ``0.02``
     of a sub-group's leader are ordered by whether their total distance lies
-    in ``[min_dist_m, max_dist_m]``.
+    in ``[min_dist_m, max_dist_m]``. When ``home_xy`` is provided, candidates
+    whose placement center ``(center_x, center_y)`` is closer to ``home_xy``
+    are preferred before the route-distance midpoint tie-breaker.
     """
     if len(candidates) <= 1:
         return list(candidates)
 
     valid = [c for c in candidates if not c.score.rejected]
     rejected = [c for c in candidates if c.score.rejected]
-    return _rank_group(valid, min_dist_m, max_dist_m) + _rank_group(
-        rejected, min_dist_m, max_dist_m
+    return _rank_group(valid, min_dist_m, max_dist_m, home_xy) + _rank_group(
+        rejected, min_dist_m, max_dist_m, home_xy
     )

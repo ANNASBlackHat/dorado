@@ -438,6 +438,37 @@ def test_rank_candidates_default_range() -> None:
     assert [c.score.total_score for c in ranked] == [0.84, 0.85]
 
 
+def test_rank_candidates_home_proximity_tiebreak() -> None:
+    G, _ = _build_grid_graph()
+    target = _make_target([("7", _digit_7_vertices())])
+    base = route_target_on_graph(G, target, PlacementCandidate(400.0, 500.0, 600.0, 0.0, 1.0))
+
+    far_cand = replace(
+        base,
+        placement=PlacementCandidate(2000.0, 1500.0, 600.0, 0.0, 1.0),
+        score=replace(base.score, total_score=0.85, total_distance_m=9000.0, rejected=False),
+    )
+    near_cand = replace(
+        base,
+        placement=PlacementCandidate(500.0, 600.0, 600.0, 0.0, 1.0),
+        score=replace(base.score, total_score=0.84, total_distance_m=6000.0, rejected=False),
+    )
+
+    # Without home_xy, far_cand wins on route-distance midpoint (9000 vs 9250 midpoint).
+    ranked_no_home = rank_candidates([far_cand, near_cand], min_dist_m=3500.0, max_dist_m=15000.0)
+    assert [c.placement.center_x for c in ranked_no_home] == [2000.0, 500.0]
+
+    # With home_xy near (450, 550), near_cand wins despite slightly lower score (0.01 delta)
+    # and slightly further route-distance midpoint offset.
+    ranked_with_home = rank_candidates(
+        [far_cand, near_cand],
+        min_dist_m=3500.0,
+        max_dist_m=15000.0,
+        home_xy=(450.0, 550.0),
+    )
+    assert [c.placement.center_x for c in ranked_with_home] == [500.0, 2000.0]
+
+
 def _digit_0_vertices(offset_x: float = 200.0, offset_y: float = 200.0) -> np.ndarray:
     return np.array(
         [
